@@ -277,6 +277,7 @@ models:
     # extra per-model knobs (optional):
     # startup_timeout: 900
     # health_path: /health
+    # idle_stop_seconds: 1800   # auto-stop when the model's log is silent for N s (reloads on next request)
     # env: {SOME_VAR: "x"}
 ```
 
@@ -302,6 +303,14 @@ Per-model fields:
   `/model` picker. `embedding` models are still fully router-managed (start/stop,
   `/v1/embeddings`) but **hidden from the picker** — so an embeddings-only backend
   can't be mis-selected as the active chat model and trip the client's 64K minimum-context check.
+- **`idle_stop_seconds`** — auto-stop after inactivity. When set (a positive integer), the
+  router stops the model once its own log has had **no new lines for that many seconds**,
+  to free RAM. The model starts again lazily on the next request. Three rules: it only
+  applies to models the router itself started (an adopted/external backend is never
+  auto-stopped), it never fires while a request to that model is still in flight, and the
+  active pointer is left in place so the *next* request restarts this same model. Leave it
+  unset/empty to disable. This is separate from any backend's own `--idle-release`: the
+  router is what decides the process gets killed.
 - **`host` / `port`** — the address the router *connects to*. By default these are parsed
   from the model's `command` (`--host`/`--port`); set `host` explicitly when the backend
   binds to a different address (e.g. splash binds `0.0.0.0` but you connect via
@@ -532,9 +541,11 @@ llm-router/
     mock_llm.py            # fake OpenAI backend (supports --delay, logs pp/tg timing at INFO)
     config.test.yaml       # TEST config (mocks, isolated ports 18xxx)
     config.adopt.yaml      # TEST config for the external-detection suite (mock, isolated port)
+    config.idle.yaml       # TEST config for the idle auto-stop suite (mocks, isolated ports 18xxx)
     config.dash.yaml       # DASHBOARD TEST config (mocks, isolated ports 185xx)
     test_suite.py          # end-to-end assertions (27 checks)
     test_external_detect.py# test: router reads a model's real id from its /v1/models (20 checks)
+    test_idle_stop.py      # test: per-model idle_stop_seconds auto-stop (in-flight, restart, external)
     dash_e2e.py            # dashboard backend end-to-end driver (isolated ports)
     dash_ctrlc.py          # dashboard live Ctrl+C / SSE-shutdown driver
     ui_test.js             # dashboard frontend jsdom test (111 checks; `npm ci` then `node tests/ui_test.js`)

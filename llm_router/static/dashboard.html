@@ -367,7 +367,7 @@ function renderInstance(inst){
       html += `<tr>
         <td>${m.name}</td>
         <td><span class="badge kind">${m.kind||'chat'}</span></td>
-        <td>${statusBadge(m)}${m.external?' <span class="hint">external</span>':''}</td>
+        <td>${statusBadge(m)}${m.external?' <span class="hint">external</span>':''}${m.idle_stop_seconds?' <span class="hint">idle-stop '+m.idle_stop_seconds+'s</span>':''}</td>
         <td class="dim">${m.port?(':'+m.port):''}${m.pid?' · pid '+m.pid:''}</td>
         <td class="num">${fmt(llm.pp_current)}</td>
         <td class="num">${fmt(llm.tg_current)}</td>
@@ -569,6 +569,7 @@ const FIELD_PH={
   'm.startup_timeout':'(optional, default 600)',
   'm.health_path':'(optional, e.g. /health)',
   'm.context_length':'(optional, e.g. 131072)',
+  'm.idle_stop_seconds':'(optional, e.g. 1800)',
 };
 const ROUTER_FIELDS=[
   ['host','Host',''],
@@ -633,6 +634,7 @@ function modelFields(){
     ['startup_timeout','Startup timeout (s)','Seconds this model backend gets to finish loading before the router gives up waiting for it. Raise for large models or slow disks.','num'],
     ['health_path','Health path','Readiness endpoint path for this model backend, overriding the router-level Health path (e.g. /health for llama.cpp).','text'],
     ['context_length','Context length','','num'],
+    ['idle_stop_seconds','Idle stop (s)','Seconds of inactivity (no new lines in the model\'s own log) after which the router stops this model to free RAM. The next request starts it again automatically. Only models the router itself started are ever auto-stopped; an already-running external backend is never touched. Leave empty to disable.','num'],
     ['reasoning_effort','Reasoning effort','','select'],
     ['kind','Kind','','kind'],
   ];
@@ -699,7 +701,7 @@ function collectStructured(){
       else { v=(el.value===''?null:el.value); }
       m[k]=v;
     });
-    ['startup_timeout','context_length'].forEach(k=>{ if(m[k]===null) delete m[k]; });
+    ['startup_timeout','context_length','idle_stop_seconds'].forEach(k=>{ if(m[k]===null) delete m[k]; });
     const envTa=card.querySelector('[data-mf=env]');
     const env={}; if(envTa) envTa.value.split('\n').forEach(line=>{ const i=line.indexOf('='); if(i>0) env[line.slice(0,i).trim()]=line.slice(i+1).trim(); });
     m.env=env;

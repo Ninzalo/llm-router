@@ -45,7 +45,7 @@ function makeData(running) {
         keep_inactive_stopped: true, preload: true },
       models: [
         { name: "qwen-local", command: "python mock_llm.py --port 18501", upstream_model: "qwen-local",
-          host: "127.0.0.1", port: 18501, startup_timeout: 25, health_path: "/health", context_length: 65536, kind: "chat", env: {} },
+          host: "127.0.0.1", port: 18501, startup_timeout: 25, health_path: "/health", context_length: 65536, kind: "chat", env: {}, idle_stop_seconds: 1800 },
         { name: "embed-local", command: "python mock_llm.py --port 18502", port: 18502, kind: "embedding",
           context_length: 8192, env: { FOO: "bar" } }
       ],
@@ -213,6 +213,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("model card: host field removed", !d.querySelector('#modelsForm [data-mf="host"]'));
   check("model card: port field removed", !d.querySelector('#modelsForm [data-mf="port"]'));
   check("model card: command field present", !!d.querySelector('#modelsForm [data-mf="command"]'));
+  const idleInp = d.querySelector('#modelsForm [data-mf="idle_stop_seconds"]');
+  check("model card: idle_stop_seconds field present", !!idleInp);
+  check("model card: idle_stop_seconds value = 1800", !!idleInp && idleInp.value === "1800");
   // Task 3: all checkboxes are now iOS-style green/red sliders (native checkbox, restyled)
   const cssText = Array.from(d.querySelectorAll('style')).map(s => s.textContent).join('');
   check("task3: slider CSS present (appearance:none + rounded track)", /input\[type=checkbox\]\{[^}]*appearance:none/.test(cssText) && /input\[type=checkbox\]\{[^}]*border-radius:12px/.test(cssText));
@@ -233,6 +236,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const embedCard = Array.from(d.querySelectorAll('#modelsForm .model-card')).find(c => (c.querySelector('[data-mf="name"]') || {}).value === 'embed-local');
   const upInput = embedCard && embedCard.querySelector('[data-mf="upstream_model"]');
   check("task4: empty model upstream_model shows (optional) placeholder", !!upInput && upInput.value === '' && /optional/i.test(upInput.getAttribute('placeholder')));
+  const embedIdle = embedCard && embedCard.querySelector('[data-mf="idle_stop_seconds"]');
+  check("model card: empty idle_stop_seconds shows (optional) placeholder", !!embedIdle && embedIdle.value === '' && /optional/i.test(embedIdle.getAttribute('placeholder')));
   const cmd0 = d.querySelector('#modelsForm [data-mf="command"]');
   check("task4: command input has a placeholder attr", !!cmd0 && !!cmd0.getAttribute('placeholder'));
   const env0 = d.querySelector('#modelsForm [data-mf="env"]');
@@ -329,6 +334,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const put = A.calls.find((c) => c.url === "/api/config" && c.method === "PUT");
   check("save -> PUT /api/config with {router,models}", !!put && !!put.body.router && Array.isArray(put.body.models));
   check("save -> PUT body includes dashboard", !!put && !!put.body.dashboard && put.body.dashboard.port === 18930 && put.body.dashboard.browser === false);
+  check("save -> PUT body carries idle_stop_seconds=1800 on qwen-local", !!put && Array.isArray(put.body.models) && put.body.models.some(m => m.name === "qwen-local" && m.idle_stop_seconds === 1800));
+  check("save -> PUT body omits idle_stop_seconds on embed-local (empty field dropped)", !!put && Array.isArray(put.body.models) && put.body.models.some(m => m.name === "embed-local" && !("idle_stop_seconds" in m)));
   check("save status shown", /Saved to/.test(d.querySelector("#cfgStatus").textContent));
 
   // theme toggle

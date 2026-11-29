@@ -892,9 +892,11 @@ def _status_block(rec) -> list:
         pid_s = f"  pid {pid}" if pid else ""
         ctx = m.get("context_length")
         ctx_s = f"  ctx {ctx}" if ctx else ""
+        idle = m.get("idle_stop_seconds")
+        idle_s = f"  idle-stop {idle}s" if idle else ""
         dflt = "  [default]" if m.get("default") else ""
         ext = "  (external)" if m.get("external") else ""
-        lines.append(f"      {name:<24} [{kind}]  {st:<7}{pid_s}{ctx_s}{dflt}{ext}")
+        lines.append(f"      {name:<24} [{kind}]  {st:<7}{pid_s}{ctx_s}{idle_s}{dflt}{ext}")
     lf = _log_file(port)
     if lf.exists():
         lines.append(f"    log      {lf}")

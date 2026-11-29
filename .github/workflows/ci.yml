@@ -43,6 +43,9 @@ jobs:
       - name: External model detection (20 checks)
         run: python tests/test_external_detect.py
 
+      - name: Idle auto-stop (idle_stop_seconds)
+        run: python tests/test_idle_stop.py
+
       - name: Dashboard rate parser (pg/tg)
         run: python tests/test_rate_parse.py
 

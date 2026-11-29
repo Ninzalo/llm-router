@@ -30,6 +30,8 @@ class ModelNotReady(Exception):
 
 
 class ModelManager:
+    _IDLE_POLL_S = 2.0  # how often the idle auto-stop watchdog checks log silence
+
     def __init__(self, cfg: RouterConfig):
         self.cfg = cfg
         self.specs: dict[str, ModelSpec] = {m.name: m for m in cfg.models}
@@ -39,6 +41,8 @@ class ModelManager:
         self.log_fds: dict[str, object] = {}
         self.active: Optional[str] = None
         self.lock = asyncio.Lock()
+        self._inflight: dict[str, int] = {}   # in-flight proxied requests per model
+        self._idle_task: Optional[asyncio.Task] = None
         self.http = httpx.AsyncClient(
             timeout=httpx.Timeout(600.0, connect=10.0, read=600.0, write=60.0, pool=30.0)
         )
@@ -137,6 +141,81 @@ class ModelManager:
                     if os.path.basename(lid).lower() == os.path.basename(cand).lower():
                         return name
         return None
+
+    # ------------------------------------------- in-flight request tracking
+    def request_started(self, name: str) -> None:
+        """A proxied request to ``name`` has begun (upstream stream is open)."""
+        self._inflight[name] = self._inflight.get(name, 0) + 1
+
+    def request_finished(self, name: str) -> None:
+        """A proxied request to ``name`` ended (stream done, error, or client
+        disconnect)."""
+        n = self._inflight.get(name, 0)
+        if n <= 1:
+            self._inflight.pop(name, None)
+        else:
+            self._inflight[name] = n - 1
+
+    # ---------------------------------------------------------- idle auto-stop
+    def start_idle_watchdog(self) -> None:
+        """Start the background task that auto-stops idle models (per-model
+        ``idle_stop_seconds``). Idempotent."""
+        if self._idle_task is None or self._idle_task.done():
+            self._idle_task = asyncio.create_task(self._idle_watchdog())
+
+    async def _idle_watchdog(self) -> None:
+        """Stop owned models whose own log has had no new lines for
+        ``idle_stop_seconds`` — the user's definition of inactivity.
+
+        Rules:
+        * only models the router itself started (``owned``); adopted external
+          backends are never touched (the router must not kill processes it did
+          not start);
+        * never while a proxied request to that model is in flight — a long
+          generation can keep the log quiet for minutes;
+        * the idle clock is the log file's mtime: every new line updates it, so
+          "no new lines for N seconds" == "mtime older than N seconds";
+        * stopping is just a plain ``stop()`` — the model starts again lazily on
+          the next request (the active pointer is deliberately left in place,
+          so the next request restarts *this* model, not the default one).
+        """
+        while True:
+            await asyncio.sleep(self._IDLE_POLL_S)
+            now = time.time()
+            for name, spec in list(self.specs.items()):
+                idle_stop = spec.idle_stop_seconds
+                if not idle_stop:
+                    continue
+                proc = self.proc.get(name)
+                if name not in self.owned or proc is None or proc.returncode is not None:
+                    continue
+                if self._inflight.get(name, 0) > 0:
+                    continue
+                try:
+                    st = os.stat(os.path.join(self.cfg.log_dir, safe_filename(name) + ".log"))
+                except OSError:
+                    continue
+                silent_for = now - st.st_mtime
+                if silent_for < idle_stop:
+                    continue
+                logger.info(
+                    "model '%s' idle: no new log lines for %.0fs "
+                    "(idle_stop_seconds=%d) -> auto-stopping to free RAM "
+                    "(it starts again on the next request)",
+                    name, silent_for, idle_stop,
+                )
+                try:
+                    async with self.lock:
+                        p = self.proc.get(name)
+                        if (
+                            name in self.owned
+                            and p is not None
+                            and p.returncode is None
+                            and self._inflight.get(name, 0) == 0
+                        ):
+                            await self.stop(name)
+                except Exception as e:
+                    logger.warning("idle auto-stop of model '%s' failed: %s", name, e)
 
     # ---------------------------------------------------------- lifecycle
     async def start(self, name: str, wait: bool = True) -> str:
@@ -316,6 +395,7 @@ class ModelManager:
                     "context_length": spec.context_length,
                     "reasoning_effort": spec.reasoning_effort,
                     "kind": spec.kind,
+                    "idle_stop_seconds": spec.idle_stop_seconds,
                     "running": running,
                     "managed": name in self.owned,
                     "external": name in self.external,
@@ -327,6 +407,13 @@ class ModelManager:
         return {"active": self.active, "models": out, "log_dir": self.cfg.log_dir}
 
     async def shutdown(self) -> None:
+        if self._idle_task is not None:
+            self._idle_task.cancel()
+            try:
+                await self._idle_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._idle_task = None
         owned = list(self.owned)
         logger.info(
             "shutting down: stopping %d owned model(s): %s",

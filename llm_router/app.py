@@ -110,7 +110,17 @@ async def _forward(mgr: ModelManager, request: Request, model_name: str) -> Resp
         fwd_headers["content-length"] = str(len(fwd_body))
 
     req = mgr.http.build_request(request.method, url, headers=fwd_headers, content=fwd_body)
-    resp = await mgr.http.send(req, stream=True)
+    # Mark the request in flight BEFORE contacting the upstream: for a
+    # non-streaming upstream response the whole generation happens inside
+    # http.send() (stream=True only returns once headers — i.e. the full body —
+    # arrive), and that is exactly when the model's log is quiet and the idle
+    # watchdog must not stop it. gen() only runs once the body starts flowing.
+    mgr.request_started(model_name)
+    try:
+        resp = await mgr.http.send(req, stream=True)
+    except Exception:
+        mgr.request_finished(model_name)
+        raise
 
     out_headers = {}
     for k, v in resp.headers.items():
@@ -128,6 +138,7 @@ async def _forward(mgr: ModelManager, request: Request, model_name: str) -> Resp
         except Exception:
             logger.exception("upstream stream error for model '%s'", model_name)
         finally:
+            mgr.request_finished(model_name)
             await resp.aclose()
 
     return StreamingResponse(gen(), status_code=resp.status_code, headers=out_headers)
@@ -138,6 +149,9 @@ def build_app(cfg: RouterConfig) -> FastAPI:
     async def lifespan(app: FastAPI):
         mgr = ModelManager(cfg)
         app.state.mgr = mgr
+        # Auto-stop models that go idle (per-model idle_stop_seconds) in the
+        # background; it only acts on models with the setting enabled.
+        mgr.start_idle_watchdog()
         logger.info(
             "router starting; default model '%s' (public base %s)",
             cfg.default_model, cfg.public_base_url,
@@ -203,7 +217,7 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         # process and must not survive the router's shutdown.
         await mgr.shutdown()
 
-    app = FastAPI(title="llm-router", version="1.4.3", lifespan=lifespan,
+    app = FastAPI(title="llm-router", version="1.5.0", lifespan=lifespan,
                   docs_url=None, openapi_url=None, redoc_url=None)
 
     def _authed(request: Request) -> bool:

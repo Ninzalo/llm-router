@@ -58,6 +58,7 @@ class ModelSpec:
     context_length: Optional[int] = None   # advertised via /v1/models
     reasoning_effort: Optional[str] = None  # model's default reasoning effort (forwarded)
     kind: str = "chat"                      # "chat" or "embedding"
+    idle_stop_seconds: Optional[int] = None  # auto-stop after N seconds of inactivity (no new lines in the model's own log); None = never
     env: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -161,6 +162,16 @@ def _parse_reasoning_effort(name: str, raw):
     return eff
 
 
+def _parse_idle_stop(name: str, raw):
+    """Per-model idle auto-stop: seconds of log silence after which the router
+    stops the model to free RAM (the next request starts it again)."""
+    if raw is None or str(raw).strip() == "":
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise ValueError(f"model '{name}': idle_stop_seconds must be a positive integer (seconds); got {raw!r}")
+    return raw
+
+
 def load_config(path: str) -> RouterConfig:
     path = os.path.abspath(path)
     with open(path, "r") as f:
@@ -198,6 +209,7 @@ def load_config(path: str) -> RouterConfig:
                 ),
                 reasoning_effort=_parse_reasoning_effort(name, m.get("reasoning_effort")),
                 kind=_parse_kind(name, m.get("kind", "chat")),
+                idle_stop_seconds=_parse_idle_stop(name, m.get("idle_stop_seconds")),
                 env=dict(m.get("env", {}) or {}),
             )
         )

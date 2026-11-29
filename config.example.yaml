@@ -28,6 +28,9 @@ models:
     context_length: 64000    # advertised via /v1/models (clients need at least 64000 to accept a model)
     reasoning_effort: medium # advertised + injected into the request when the client omits it
     kind: chat
+    # idle_stop_seconds: 1800  # optional: auto-stop this model when its log has had no
+                               #   new lines for N seconds (the router restarts it on the
+                               #   next request; only router-started models are ever touched)
     # The command that starts THIS model's backend (it must serve an OpenAI-compatible /v1).
     # Example for a local splash server:
     command: splash serve --model my-model --host 0.0.0.0 --port 8080 --max-context 64000 --idle-release 1800

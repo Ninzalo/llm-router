@@ -13,6 +13,7 @@ can be verified end to end.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import random
 import time
@@ -73,6 +74,12 @@ def _log_timing() -> None:
 @app.post("/v1/chat/completions")
 async def chat(request: Request):
     data = await request.json()
+    if STATE.get("respond_delay"):
+        # Simulate a long generation: the response (and therefore the per-request
+        # "Done" log line) is delayed, so the model's log goes quiet WHILE a
+        # request is in flight — used to verify the router never idle-stops a
+        # model mid-request.
+        await asyncio.sleep(float(STATE["respond_delay"]))
     model = data.get("model")
     msgs = data.get("messages") or []
     stream = bool(data.get("stream"))
@@ -116,8 +123,12 @@ if __name__ == "__main__":
     ap.add_argument("--model", default="mock")
     ap.add_argument("--delay", type=float, default=0.0,
                     help="sleep this long before serving (simulates a slow model load)")
+    ap.add_argument("--respond-delay", type=float, default=0.0,
+                    help="sleep this long before replying to each request (simulates a long generation)")
     a = ap.parse_args()
     STATE["model"] = a.model
+    if a.respond_delay:
+        STATE["respond_delay"] = a.respond_delay
     if a.delay > 0:
         time.sleep(a.delay)
     # log at INFO so the per-model log file (what `llm-router watch --llm` tails)

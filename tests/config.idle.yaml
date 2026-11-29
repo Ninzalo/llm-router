@@ -1,0 +1,38 @@
+# TEST config — validates per-model idle auto-stop (isolated 18xxx ports only).
+#
+#   idle-a  : router-owned, idle_stop_seconds=4, slow replies (8s) ->
+#             in-flight protection + auto-stop + lazy restart
+#   idle-b  : no idle_stop_seconds -> must NEVER be auto-stopped
+#   idle-c  : started EXTERNALLY by the test (adopted), idle_stop_seconds=4 ->
+#             must NEVER be auto-stopped (the router only kills what it started)
+router:
+  host: 127.0.0.1
+  port: 18788
+  api_key: ""
+  default_model: idle-a
+  startup_timeout: 30
+  health_interval: 0.2
+  log_dir: ./logs.idle
+  keep_inactive_stopped: true
+  preload: true
+
+models:
+  - name: idle-a
+    upstream_model: mock-a
+    port: 18084
+    context_length: 131072
+    idle_stop_seconds: 4
+    command: python3 mock_llm.py --host 127.0.0.1 --port 18084 --model mock-a --respond-delay 8
+
+  - name: idle-b
+    upstream_model: mock-b
+    port: 18085
+    context_length: 131072
+    command: python3 mock_llm.py --host 127.0.0.1 --port 18085 --model mock-b
+
+  - name: idle-c
+    upstream_model: mock-c
+    port: 18086
+    context_length: 131072
+    idle_stop_seconds: 4
+    command: python3 mock_llm.py --host 127.0.0.1 --port 18086 --model mock-c
