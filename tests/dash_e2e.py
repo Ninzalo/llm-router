@@ -327,13 +327,26 @@ try:
     check("run-instance ok", rj.get("ok") is True, body)
     check("run-instance launch_pid present", isinstance(rj.get("launch_pid"), int), str(rj))
     check("instance :18591 /health up", wait_up(f"http://127.0.0.1:{INST2}/health", tries=40))
-    time.sleep(1.5)
+    # The instance is launched ASYNCHRONOUSLY: /health answers as soon as the
+    # child's FastAPI starts, which is BEFORE the preloaded model becomes
+    # ready (a cold Python+uvicorn import takes several seconds on a loaded
+    # machine). Poll for the active model instead of a fixed sleep — a fixed
+    # 1.5 s flaked this check on slow hosts.
+    active2 = None
+    for _ in range(60):   # up to 30 s for the preload to finish
+        st, body, _ = http(f"http://127.0.0.1:{DASH}/api/instances")
+        i2p = {i["port"]: i for i in json.loads(body).get("instances", [])}.get(INST2, {})
+        active2 = i2p.get("active")
+        if active2 == "qwen-second":
+            break
+        time.sleep(0.5)
     st, body, _ = http(f"http://127.0.0.1:{DASH}/api/instances")
     inst2 = json.loads(body)
     by_port2 = {i["port"]: i for i in inst2["instances"]}
     check("instance :18591 present", INST2 in by_port2, str(list(by_port2)))
     i2 = by_port2.get(INST2, {})
-    check("instance :18591 active==qwen-second", i2.get("active") == "qwen-second", str(i2.get("active")))
+    check("instance :18591 active==qwen-second", i2.get("active") == "qwen-second",
+          f"active={i2.get('active')!r} (last polled {active2!r})")
     m2 = {m["name"]: m for m in i2.get("models", [])}
     check("instance :18591 has qwen-second only", "qwen-second" in m2 and "qwen-local" not in m2, str(list(m2)))
 
