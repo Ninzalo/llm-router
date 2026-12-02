@@ -613,9 +613,22 @@ def _collect_router_pids(port: int | None) -> list:
             pid = int(parts[0])
             if pid in seen or pid == me:
                 continue
-            if _is_router_server(parts[1]):
-                seen.add(pid)
-                pids.append(pid)
+            cmd = parts[1]
+            if not _is_router_server(cmd):
+                continue
+            # Port-scope the ps scan the same way as the pidfile lookup: with
+            # `stop --port N` only a server that explicitly targets N in its
+            # command line may be matched. A server whose port comes from its
+            # config file (no --port flag) has no provable port and is
+            # reachable by an UNSCOPED stop only — a scoped stop must never
+            # signal it. Without this check, a test's `stop --port 18xxx`
+            # matched EVERY running router on the machine and SIGTERMed a
+            # live instance whose graceful shutdown then stopped the model
+            # the user was actively using.
+            if port is not None and _cmdline_port(cmd) != port:
+                continue
+            seen.add(pid)
+            pids.append(pid)
     except Exception:
         pass
     return pids
