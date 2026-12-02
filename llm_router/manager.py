@@ -30,7 +30,7 @@ class ModelNotReady(Exception):
 
 
 class ModelManager:
-    _IDLE_POLL_S = 2.0  # how often the idle auto-stop watchdog checks log silence
+    _IDLE_POLL_S = 2.0  # how often the idle auto-stop watchdog checks for idle models
 
     def __init__(self, cfg: RouterConfig):
         self.cfg = cfg
@@ -42,6 +42,7 @@ class ModelManager:
         self.active: Optional[str] = None
         self.lock = asyncio.Lock()
         self._inflight: dict[str, int] = {}   # in-flight proxied requests per model
+        self._last_answered: dict[str, float] = {}  # monotonic ts: last answered prompt (or ready)
         self._idle_task: Optional[asyncio.Task] = None
         self.http = httpx.AsyncClient(
             timeout=httpx.Timeout(600.0, connect=10.0, read=600.0, write=60.0, pool=30.0)
@@ -156,6 +157,14 @@ class ModelManager:
         else:
             self._inflight[name] = n - 1
 
+    def request_answered(self, name: str) -> None:
+        """The response to a prompt for ``name`` was fully delivered to the
+        client. This is the event that resets the idle auto-stop clock — the
+        clock measures time since the last *answered prompt*, not since the
+        model's last log line (a backend may keep logging, or go quiet in the
+        log, independently of whether the user's prompt was answered)."""
+        self._last_answered[name] = time.monotonic()
+
     # ---------------------------------------------------------- idle auto-stop
     def start_idle_watchdog(self) -> None:
         """Start the background task that auto-stops idle models (per-model
@@ -164,7 +173,7 @@ class ModelManager:
             self._idle_task = asyncio.create_task(self._idle_watchdog())
 
     async def _idle_watchdog(self) -> None:
-        """Stop owned models whose own log has had no new lines for
+        """Stop owned models that have answered no prompt for
         ``idle_stop_seconds`` — the user's definition of inactivity.
 
         Rules:
@@ -172,16 +181,22 @@ class ModelManager:
           backends are never touched (the router must not kill processes it did
           not start);
         * never while a proxied request to that model is in flight — a long
-          generation can keep the log quiet for minutes;
-        * the idle clock is the log file's mtime: every new line updates it, so
-          "no new lines for N seconds" == "mtime older than N seconds";
+          generation must not be killed mid-request;
+        * never while the model is still starting up — the idle clock starts
+          when the model became ready, so a long load is "running", not idle;
+        * the idle clock is the moment the response to the last prompt was
+          fully delivered to the client (``request_answered``), NOT the model's
+          log mtime: a backend that keeps logging while serving no prompts
+          (heartbeats, keep-alive lines) can no longer cheat the watchdog, and
+          a log that goes quiet early or keeps talking late no longer shifts
+          the window;
         * stopping is just a plain ``stop()`` — the model starts again lazily on
           the next request (the active pointer is deliberately left in place,
           so the next request restarts *this* model, not the default one).
         """
         while True:
             await asyncio.sleep(self._IDLE_POLL_S)
-            now = time.time()
+            now = time.monotonic()
             for name, spec in list(self.specs.items()):
                 idle_stop = spec.idle_stop_seconds
                 if not idle_stop:
@@ -191,18 +206,17 @@ class ModelManager:
                     continue
                 if self._inflight.get(name, 0) > 0:
                     continue
-                try:
-                    st = os.stat(os.path.join(self.cfg.log_dir, safe_filename(name) + ".log"))
-                except OSError:
+                last = self._last_answered.get(name)
+                if last is None:
                     continue
-                silent_for = now - st.st_mtime
-                if silent_for < idle_stop:
+                idle_for = now - last
+                if idle_for < idle_stop:
                     continue
                 logger.info(
-                    "model '%s' idle: no new log lines for %.0fs "
+                    "model '%s' idle: no answered prompt for %.0fs "
                     "(idle_stop_seconds=%d) -> auto-stopping to free RAM "
                     "(it starts again on the next request)",
-                    name, silent_for, idle_stop,
+                    name, idle_for, idle_stop,
                 )
                 try:
                     async with self.lock:
@@ -259,6 +273,13 @@ class ModelManager:
 
         if wait:
             await self._wait_ready(name)
+        # The idle auto-stop clock for a freshly (re)started model starts NOW,
+        # when it is ready to serve — not at spawn: a model that is still
+        # loading is "running" and must never be auto-stopped mid-startup.
+        # (An already-running model keeps its clock, which is reset by each
+        # answered prompt; adopted external models are never auto-stopped.)
+        if not alive:
+            self._last_answered[name] = time.monotonic()
         return name
 
     async def _spawn(self, name: str) -> None:
@@ -325,6 +346,7 @@ class ModelManager:
                     await proc.wait()
             self.proc.pop(name, None)
             self.owned.discard(name)
+            self._last_answered.pop(name, None)
             fd = self.log_fds.pop(name, None)
             if fd is not None:
                 try:

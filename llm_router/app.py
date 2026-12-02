@@ -112,10 +112,18 @@ async def _forward(mgr: ModelManager, request: Request, model_name: str) -> Resp
     req = mgr.http.build_request(request.method, url, headers=fwd_headers, content=fwd_body)
     # Mark the request in flight BEFORE contacting the upstream: for a
     # non-streaming upstream response the whole generation happens inside
-    # http.send() (stream=True only returns once headers — i.e. the full body —
-    # arrive), and that is exactly when the model's log is quiet and the idle
-    # watchdog must not stop it. gen() only runs once the body starts flowing.
+    # http.send() (stream=True only returns once headers arrive), and that is
+    # exactly when the model's log is quiet and the idle watchdog must not
+    # stop it. gen() only runs once the body starts flowing.
     mgr.request_started(model_name)
+    # A request the client expects an answer to (a prompt): POST to
+    # .../chat/completions. Only the FULL delivery of its response resets the
+    # idle auto-stop clock — the "time since the last answered prompt" — while
+    # other proxied calls (e.g. GET /v1/models) leave the clock untouched.
+    is_prompt = (
+        request.method == "POST"
+        and request.url.path.rstrip("/").lower().endswith("chat/completions")
+    )
     try:
         resp = await mgr.http.send(req, stream=True)
     except Exception:
@@ -132,12 +140,21 @@ async def _forward(mgr: ModelManager, request: Request, model_name: str) -> Resp
         out_headers[k] = v
 
     async def gen():
+        answered = False
         try:
             async for chunk in resp.aiter_raw():
                 yield chunk
+            # The loop finishing means the ENTIRE upstream body has been
+            # delivered (non-streaming: the whole JSON; streaming: the final
+            # [DONE] chunk). A failed request (error mid-stream, upstream 4xx)
+            # never reaches this line, so it does not count as an answer.
+            if is_prompt and resp.status_code < 400:
+                answered = True
         except Exception:
             logger.exception("upstream stream error for model '%s'", model_name)
         finally:
+            if answered:
+                mgr.request_answered(model_name)
             mgr.request_finished(model_name)
             await resp.aclose()
 
@@ -217,7 +234,7 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         # process and must not survive the router's shutdown.
         await mgr.shutdown()
 
-    app = FastAPI(title="llm-router", version="1.5.0", lifespan=lifespan,
+    app = FastAPI(title="llm-router", version="1.5.1", lifespan=lifespan,
                   docs_url=None, openapi_url=None, redoc_url=None)
 
     def _authed(request: Request) -> bool:

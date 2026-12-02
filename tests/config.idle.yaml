@@ -5,6 +5,9 @@
 #   idle-b  : no idle_stop_seconds -> must NEVER be auto-stopped
 #   idle-c  : started EXTERNALLY by the test (adopted), idle_stop_seconds=4 ->
 #             must NEVER be auto-stopped (the router only kills what it started)
+#   idle-d  : router-owned, idle_stop_seconds=4, heartbeat log line every 1s
+#             (the log mtime is ALWAYS fresh) -> still auto-stopped N s after
+#             the last ANSWERED prompt: the idle clock is not the log mtime
 router:
   host: 127.0.0.1
   port: 18788
@@ -36,3 +39,10 @@ models:
     context_length: 131072
     idle_stop_seconds: 4
     command: python3 mock_llm.py --host 127.0.0.1 --port 18086 --model mock-c
+
+  - name: idle-d
+    upstream_model: mock-d
+    port: 18087
+    context_length: 131072
+    idle_stop_seconds: 4
+    command: python3 mock_llm.py --host 127.0.0.1 --port 18087 --model mock-d --log-interval 1

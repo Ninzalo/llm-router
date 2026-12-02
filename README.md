@@ -277,7 +277,7 @@ models:
     # extra per-model knobs (optional):
     # startup_timeout: 900
     # health_path: /health
-    # idle_stop_seconds: 1800   # auto-stop when the model's log is silent for N s (reloads on next request)
+    # idle_stop_seconds: 1800   # auto-stop N s after the last answered prompt (reloads on next request)
     # env: {SOME_VAR: "x"}
 ```
 
@@ -303,13 +303,19 @@ Per-model fields:
   `/model` picker. `embedding` models are still fully router-managed (start/stop,
   `/v1/embeddings`) but **hidden from the picker** — so an embeddings-only backend
   can't be mis-selected as the active chat model and trip the client's 64K minimum-context check.
-- **`idle_stop_seconds`** — auto-stop after inactivity. When set (a positive integer), the
-  router stops the model once its own log has had **no new lines for that many seconds**,
-  to free RAM. The model starts again lazily on the next request. Three rules: it only
-  applies to models the router itself started (an adopted/external backend is never
-  auto-stopped), it never fires while a request to that model is still in flight, and the
-  active pointer is left in place so the *next* request restarts this same model. Leave it
-  unset/empty to disable. This is separate from any backend's own `--idle-release`: the
+- **`idle_stop_seconds`** — auto-stop after inactivity. When set (a positive
+  integer), the router stops the model once it has **answered no prompt for
+  that many seconds** — the clock starts when the model became ready and
+  resets every time the response to a `/v1/chat/completions` request is fully
+  delivered — to free RAM. It is keyed on the last answered prompt, not on the
+  model's log activity (a backend that keeps logging while serving no prompts
+  can't cheat the watchdog, and a model that is still loading is "running" and
+  is never stopped mid-startup). The model starts again lazily on the next
+  request. Three rules: it only applies to models the router itself started
+  (an adopted/external backend is never auto-stopped), it never fires while a
+  request to that model is still in flight, and the active pointer is left in
+  place so the *next* request restarts this same model. Leave it unset/empty to
+  disable. This is separate from any backend's own `--idle-release`: the
   router is what decides the process gets killed.
 - **`host` / `port`** — the address the router *connects to*. By default these are parsed
   from the model's `command` (`--host`/`--port`); set `host` explicitly when the backend

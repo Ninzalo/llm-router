@@ -125,10 +125,21 @@ if __name__ == "__main__":
                     help="sleep this long before serving (simulates a slow model load)")
     ap.add_argument("--respond-delay", type=float, default=0.0,
                     help="sleep this long before replying to each request (simulates a long generation)")
+    ap.add_argument("--log-interval", type=float, default=0.0,
+                    help="write a heartbeat line to stdout every N seconds — simulates a backend that keeps logging even while no prompt is being served (the idle auto-stop must NOT key on this)")
     a = ap.parse_args()
     STATE["model"] = a.model
     if a.respond_delay:
         STATE["respond_delay"] = a.respond_delay
+    if a.log_interval > 0:
+        import threading
+
+        def _heartbeat():
+            while True:
+                time.sleep(a.log_interval)
+                print(f"{time.strftime('%H:%M:%S')} heartbeat (no prompt in flight)", flush=True)
+
+        threading.Thread(target=_heartbeat, daemon=True).start()
     if a.delay > 0:
         time.sleep(a.delay)
     # log at INFO so the per-model log file (what `llm-router watch --llm` tails)

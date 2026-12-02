@@ -58,7 +58,7 @@ class ModelSpec:
     context_length: Optional[int] = None   # advertised via /v1/models
     reasoning_effort: Optional[str] = None  # model's default reasoning effort (forwarded)
     kind: str = "chat"                      # "chat" or "embedding"
-    idle_stop_seconds: Optional[int] = None  # auto-stop after N seconds of inactivity (no new lines in the model's own log); None = never
+    idle_stop_seconds: Optional[int] = None  # auto-stop N s after the last answered prompt (clock starts when the model is ready); None = never
     env: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -163,8 +163,9 @@ def _parse_reasoning_effort(name: str, raw):
 
 
 def _parse_idle_stop(name: str, raw):
-    """Per-model idle auto-stop: seconds of log silence after which the router
-    stops the model to free RAM (the next request starts it again)."""
+    """Per-model idle auto-stop: seconds after the last *answered prompt*
+    (or after the model became ready, until the first answer) after which the
+    router stops the model to free RAM (the next request starts it again)."""
     if raw is None or str(raw).strip() == "":
         return None
     if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
