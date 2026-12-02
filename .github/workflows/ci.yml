@@ -61,6 +61,9 @@ jobs:
       - name: Stop stops watcher tailers
         run: bash tests/test_stop_watchers.sh
 
+      - name: Stop is port-scoped (never touches other instances)
+        run: bash tests/test_stop_scoped.sh
+
       - name: No stray test ports left behind
         run: python tests/check_stray_ports.py
 

@@ -128,8 +128,9 @@ def main():
     finally:
         cleanup()
         time.sleep(1)
-        # stop the router instance too (daemonized, may survive)
-        subprocess.run([LLMROUTER, "stop", "-c", CFG], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # stop the router instance too (daemonized, may survive). Scoped to
+        # this test's port: an unscoped stop would kill any live router.
+        subprocess.run([LLMROUTER, "stop", "--port", str(ROUTER_PORT)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     print("RESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1

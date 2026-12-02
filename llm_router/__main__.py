@@ -654,6 +654,16 @@ def _cmdline_port(cmd: str):
     return int(m.group(1)) if m else None
 
 
+def _pid_cmdline_port(pid: int):
+    """The `--port` value in a pid's command line (int), or None if absent/unknown."""
+    try:
+        out = subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "command="], text=True)
+    except Exception:
+        return None
+    return _cmdline_port(out)
+
+
 def _collect_watch_pids(port: int | None) -> list:
     """PIDs of running `watch` / `watch --llm` tailers (other terminal tabs).
     Only real python/llm-router `watch` processes count (see _is_watch_process).
@@ -1344,7 +1354,7 @@ The dashboard is its **own process** and **never auto-starts a router** — use 
 ## Usage
 
     llm-router dashboard [--host H] [--port N] [-c CONFIG] [-d|--detached] [--no-browser]
-    llm-router dashboard stop
+    llm-router dashboard stop [--port N]
 
 ## Arguments
 
@@ -1356,6 +1366,7 @@ The dashboard is its **own process** and **never auto-starts a router** — use 
 | `-d, --detached`    | run in the background (log to `dashboard.log`); default is foreground |
 | `--no-browser`      | don't auto-open the browser this run (overrides `dashboard.browser` in config) |
 | `stop`              | stop a running dashboard (the `-d` one and any foreground one) |
+| `stop --port N`     | stop only the dashboard on port N (the safe, scoped form for scripts/tests) |
 
 By default `llm-router dashboard` runs in the **foreground** and **Ctrl+C** stops
 it, and it **opens the dashboard in your default browser** (new window). With `-d`
@@ -1423,13 +1434,18 @@ def _is_dashboard_process(cmd: str) -> bool:
 
 
 def _collect_dashboard_pids(port: int | None) -> list:
-    """PIDs of running dashboard servers (the `-d` pidfile + any foreground/stray)."""
+    """PIDs of running dashboard servers (the `-d` pidfile + any foreground/stray).
+
+    When `port` is given, only dashboards whose command line carries
+    `--port <port>` are returned — the pidfile itself records no port, so a
+    pidfile candidate is accepted only if that pid's command line matches."""
     pids, seen = [], set()
     me = os.getpid()
     pid = _read_pid(_dash_pidfile())
     if pid and pid != me and _pid_alive(pid) and pid not in seen:
-        seen.add(pid)
-        pids.append(pid)
+        if port is None or _pid_cmdline_port(pid) == port:
+            seen.add(pid)
+            pids.append(pid)
     try:
         out = subprocess.check_output(["ps", "-A", "-o", "pid=", "-o", "command="], text=True)
     except Exception:
@@ -1452,8 +1468,12 @@ def _collect_dashboard_pids(port: int | None) -> list:
 
 
 def cmd_dashboard_stop(args) -> int:
-    """Stop a running dashboard (the `-d` background one and any foreground one)."""
-    pids = _collect_dashboard_pids(None)
+    """Stop a running dashboard (the `-d` background one and any foreground one).
+
+    With `--port N` the stop is scoped to dashboards whose command line
+    carries `--port N`, so scripts/tests that stop their own dashboard can
+    never reach a different one (e.g. a live dashboard the user has open)."""
+    pids = _collect_dashboard_pids(getattr(args, "port", None))
     if not pids:
         print("no running dashboard found (nothing to stop)")
         return 0

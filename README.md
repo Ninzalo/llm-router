@@ -133,7 +133,7 @@ llm-router models     [--config P]                            # list preconfigur
 llm-router check      [--config P]                            # validate + print the resolved specs (no server)
 llm-router config     [--path P] [--print]                    # open the config in $EDITOR (or --print the path)
 llm-router dashboard  [--host H] [--port N] [-c P] [-d] [--no-browser]   # web dashboard (opens your browser; -d = background)
-llm-router dashboard stop                                                  # stop a running dashboard
+llm-router dashboard stop [--port N]                                 # stop a running dashboard (--port N: only the dashboard on that port)
 llm-router --version                                                       # print the version
 ```
 
@@ -387,7 +387,7 @@ llm-router dashboard --port 9000 --host 0.0.0.0
 llm-router dashboard -c /path/config.yaml
 llm-router dashboard --no-browser    # print the URL but don't open a browser window
 llm-router dashboard -d              # detached (background); logs to dashboard.log
-llm-router dashboard stop            # stop it (the -d one and any foreground one)
+llm-router dashboard stop [--port N]  # stop it (the -d one and any foreground one; --port N limits it to that port)
 ```
 
 | flag                | description |
@@ -398,6 +398,7 @@ llm-router dashboard stop            # stop it (the -d one and any foreground on
 | `-d, --detached`    | run in the background (log to `dashboard.log`); default is foreground |
 | `--no-browser`      | don't auto-open a browser window this run (overrides `dashboard.browser`; just print the URL) |
 | `stop`              | stop a running dashboard |
+| `stop --port N`     | stop only the dashboard on port N (the safe, scoped form for scripts/tests) |
 
 By default `llm-router dashboard` **opens the dashboard in your default browser** (a new
 window) as soon as it comes up — unless `dashboard.browser` is set to `false` in the config

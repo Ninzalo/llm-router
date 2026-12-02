@@ -394,9 +394,9 @@ try:
     check("after clear, the pooled router average is empty too",
           empty(i1c.get("router")), str(i1c.get("router")))
 
-    # ---- 14. llm-router dashboard stop ----
-    print("== llm-router dashboard stop ==")
-    rc, out = cli("dashboard", "stop", timeout=30)
+    # ---- 14. llm-router dashboard stop (scoped to THIS test's dashboard port) ----
+    print(f"== llm-router dashboard stop --port {DASH} ==")
+    rc, out = cli("dashboard", "stop", "--port", str(DASH), timeout=30)
     check("dashboard stop rc==0", rc == 0, out)
     check("dashboard stop message", "stopped" in out.lower(), out)
     time.sleep(1.0)
@@ -407,18 +407,21 @@ try:
     rc, out = cli("dashboard", "-d", "--config", CFG, timeout=40)
     check("dashboard (no --port) rc==0", rc == 0, out)
     check(f"dashboard up on config port :{DASHCFG}", wait_up(f"http://127.0.0.1:{DASHCFG}/health", tries=30))
-    rc, out = cli("dashboard", "stop", timeout=30)
+    rc, out = cli("dashboard", "stop", "--port", str(DASHCFG), timeout=30)
     check("dashboard (config port) stop ok", rc == 0, out)
     time.sleep(1.0)
     check(f"dashboard :{DASHCFG} down", not up(f"http://127.0.0.1:{DASHCFG}/health", timeout=2))
 
 finally:
     # ----------------------------------------------------------- cleanup
+    # Scoped stops only: this test's own instances, never the machine-wide
+    # unscoped `stop` (which would kill any live router, e.g. :8787).
     print("== cleanup ==")
-    try:
-        cli("stop", timeout=30)
-    except Exception as e:
-        print("  (stop failed:", e, ")")
+    for _p in (ROUTER1, INST2):
+        try:
+            cli("stop", "--port", str(_p), timeout=30)
+        except Exception as e:
+            print(f"  (stop --port {_p} failed:", e, ")")
     time.sleep(1.0)
     for port in (ROUTER1, INST2, DASH, DASHCFG):
         still = up(f"http://127.0.0.1:{port}/health", timeout=1)
