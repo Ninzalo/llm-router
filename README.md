@@ -37,8 +37,12 @@ llm-router is the missing layer:
   itself, or adopt a server you started elsewhere (a `launchd`/`systemd` unit,
   another terminal). Adopted models are never stopped by the router.
 - **Live config reload.** Add, edit, or remove a model in `config.yaml` (or via
-  the dashboard) and the router picks it up on the next poll — no restart, no
-  dropped connections. `/v1/models` reflects the change immediately.
+  the dashboard) and the router picks it up on the next poll — no router
+  restart, no dropped connections. `/v1/models` reflects the change
+  immediately. Change a running model's startup `command` or `env` and the
+  router **restarts that model safely in place**: in-flight requests drain
+  first, the old process is confirmed exited before the new one loads, and a
+  model it didn't start is never touched.
 - **A real web dashboard.** Manage instances and models, switch the active one,
   and edit config from the browser — no terminal required.
 - **Shuts down cleanly, every time.** Owned backends are torn down on `Ctrl-C`,
@@ -148,7 +152,8 @@ any time with `llm-router switch <name>` or from the dashboard.
 | **OpenAI-compatible proxy** | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/health` — stream and non-stream, pass-through of `temperature`, `top_p`, `max_tokens`, `stop`, tools, etc. |
 | **Memory-safe switching** | Exactly one large chat model in RAM; the previous one is stopped and *confirmed exited* before the next loads. |
 | **Owned or adopted backends** | Launch + supervise a model, or adopt a server running elsewhere; adopted models are never killed by the router. |
-| **Live config reload** | Config edits (dashboard or hand-edited) apply within seconds — add/remove/change models with no restart. Invalid edits are rejected, never crash the router. |
+| **Live config reload** | Config edits (dashboard or hand-edited) apply within seconds — add/remove/edit models with no router restart. Invalid edits are rejected, never crash the router. |
+| **Safe restart on command change** | Edit a running model's startup `command`/`env` and the router restarts it in place — in-flight requests drain first, the old process is confirmed exited before the new one loads, adopted/external models are never touched. |
 | **Model picker semantics** | Advertises `context_length` (clients require ≥ 64000 to accept a chat model) and injects a sensible `reasoning_effort` when the client omits it. |
 | **Chat & embedding kinds** | Embedding models are hidden from the picker but routable by name; the router routes each request to the right backend. |
 | **Idle auto-stop** | Optionally stop a model after N seconds of log silence; the router restarts it on the next request. |
@@ -267,7 +272,8 @@ A single-page UI for running and managing the router from the browser:
   if it isn't up, and each instance card has a **Stop** button. The dashboard is
   its own process and never auto-starts a router.
 - **Config editor** — edit `config.yaml` in the browser with validation; saved
-  changes are picked up by running routers via live reload (no restart).
+  changes are picked up by running routers via live reload (no router restart).
+  Editing a running model's `command`/`env` safely restarts that model.
 - **Live logs** — watch router and model logs in place.
 
 It runs on its own `dashboard.host:dashboard.port` (separate from the router),
@@ -351,6 +357,7 @@ npm install && node tests/ui_test.js
 python tests/test_idle_stop.py
 python tests/test_external_detect.py
 python tests/test_live_reload.py
+python tests/test_restart_on_command_change.py
 bash tests/run_test.sh        # core suite
 ```
 

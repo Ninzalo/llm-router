@@ -54,6 +54,9 @@ jobs:
       - name: Live config reload (add/remove/edit models, no restart)
         run: python tests/test_live_reload.py
 
+      - name: Safe restart on command/env change (drains in-flight, owned only)
+        run: python tests/test_restart_on_command_change.py
+
       - name: Dashboard rate parser (pp/tg)
         run: python tests/test_rate_parse.py
 

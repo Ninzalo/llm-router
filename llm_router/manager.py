@@ -248,8 +248,13 @@ class ModelManager:
           to free RAM, and the active pointer is cleared if one was removed
           (adopted/external models are never killed, only unlisted);
         * **edited** models get their new settings (context_length,
-          reasoning_effort, kind, idle_stop_seconds, …); a running process is
-          not restarted — stop/start (or switch) it for a changed command/port.
+          reasoning_effort, kind, idle_stop_seconds, …) applied to subsequent
+          requests with no restart; when a model's *launch* config (``command``
+          or ``env`` — exactly what the router spawns with) changed and the
+          router had it running, it is **safely restarted** in place: in-flight
+          requests are drained first (bounded grace), only owned models are
+          touched, and the old process fully exits before the new one spawns.
+          External/adopted backends are never restarted.
 
         An invalid config (e.g. a ``default_model`` that no longer exists) is
         rejected and the previous config is kept. Returns ``True`` when the new
@@ -279,6 +284,19 @@ class ModelManager:
             changed = [
                 n for n in (new_names & old_names) if old_specs[n] != self.specs[n]
             ]
+            # Which edited models must be RESTARTED, not just updated in place?
+            # command + env are exactly what _spawn() runs, so a changed command
+            # or env only takes effect on a fresh process. Only models the router
+            # itself started (owned) and is still running qualify; external or
+            # adopted backends are never restarted by the router.
+            restart_needed = [
+                n for n in changed
+                if (old_specs[n].command != self.specs[n].command
+                    or old_specs[n].env != self.specs[n].env)
+                and n in self.owned
+                and self.proc.get(n) is not None
+                and self.proc[n].returncode is None
+            ]
             # Prune removed models: stop anything the router started (free RAM),
             # clear the active pointer, drop bookkeeping. External/adopted models
             # are never killed by the router, so they are only unlisted.
@@ -299,10 +317,105 @@ class ModelManager:
             if removed:
                 logger.info("live-reload: removed model(s): %s", ", ".join(sorted(removed)))
             if changed:
-                logger.info("live-reload: updated model(s): %s", ", ".join(sorted(changed)))
+                _restart_set = set(restart_needed)
+                in_place = sorted(n for n in changed if n not in _restart_set)
+                if in_place:
+                    logger.info(
+                        "live-reload: updated model(s): %s (new settings apply to "
+                        "subsequent requests; the running process is untouched)",
+                        ", ".join(in_place),
+                    )
+                if restart_needed:
+                    logger.info(
+                        "live-reload: launch config changed for %s -> restarting "
+                        "to apply the new command", ", ".join(sorted(restart_needed)),
+                    )
             if not (added or removed or changed):
                 logger.info("live-reload: config reloaded (no model-list changes)")
+        # Restart OUTSIDE the reload lock — each restart takes the lock itself
+        # (drain -> stop -> start). Sequential: models are never loaded two at a
+        # time, and one model's failed restart does not block the others.
+        for name in restart_needed:
+            try:
+                await self._restart_for_config_change(name)
+            except Exception as e:
+                logger.error(
+                    "live-reload: error restarting '%s' after its config change: %s",
+                    name, e,
+                )
         return True
+
+    # ---------------------------------------------------------- restart after a launch-config change
+    @staticmethod
+    def _restart_grace_s() -> float:
+        """Seconds to let in-flight requests drain before restarting a model whose
+        launch config changed (default 60, env-overridable).
+
+        ``LLM_ROUTER_RESTART_GRACE_S`` overrides it (the LLM_ROUTER_* env
+        convention); a non-numeric or non-positive value falls back to 60.
+        """
+        raw = os.environ.get("LLM_ROUTER_RESTART_GRACE_S")
+        if raw:
+            try:
+                val = float(raw)
+            except ValueError:
+                val = 0.0
+            if val > 0:
+                return val
+        return 60.0
+
+    async def _restart_for_config_change(self, name: str) -> None:
+        """Restart an owned, running model after its launch command/env changed.
+
+        The config watcher calls this when a model's ``command`` or ``env``
+        (exactly what ``_spawn`` runs) was edited on disk — a new launch command
+        only takes effect on a fresh process. Safety rules, the same ones the
+        idle watchdog follows:
+
+        * only models the router started (``owned``) are touched — external or
+          adopted backends are never restarted;
+        * in-flight requests get a grace window (``_restart_grace_s``) to drain
+          first, so a generation in progress is not cut off; if the model is
+          still busy when the grace expires it is restarted anyway and the
+          in-flight response is interrupted (logged);
+        * the old process is fully exited (``stop`` confirms it) before the new
+          one is spawned — never two copies of the model in memory at once;
+        * if the new command fails to start, the failure is logged loudly and the
+          model stays down until the command is fixed — a bad edit surfaces
+          instead of being silently ignored (same as a failed switch).
+        """
+        grace = self._restart_grace_s()
+        deadline = time.monotonic() + grace
+        while self._inflight.get(name, 0) > 0 and time.monotonic() < deadline:
+            await asyncio.sleep(0.25)
+        if self._inflight.get(name, 0) > 0:
+            logger.warning(
+                "model '%s' is still serving a request after a %.0fs grace "
+                "window; restarting it anyway — the in-flight response will be "
+                "interrupted", name, grace,
+            )
+        async with self.lock:
+            # Re-check under the lock: the model may have been stopped, switched
+            # away from, or removed while we were draining.
+            proc = self.proc.get(name)
+            if (
+                name not in self.specs
+                or name not in self.owned
+                or proc is None
+                or proc.returncode is not None
+            ):
+                return
+            logger.info("restarting model '%s' to apply its new launch config", name)
+            await self.stop(name)
+            try:
+                await self.start(name, wait=True)
+                logger.info("model '%s' restarted with its new launch config", name)
+            except ModelNotReady as e:
+                logger.error(
+                    "model '%s' failed to restart with its new launch config: %s "
+                    "— it is DOWN until the command is fixed (see its log)",
+                    name, e,
+                )
 
     # ---------------------------------------------------------- lifecycle
     async def start(self, name: str, wait: bool = True) -> str:
