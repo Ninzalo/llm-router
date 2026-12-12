@@ -47,6 +47,8 @@
   .badge.active{background:rgba(22,163,74,.15);color:var(--good)} .badge.active .dot{background:var(--good)}
   .badge.running{background:rgba(59,130,246,.15);color:var(--accent)} .badge.running .dot{background:var(--accent)}
   .badge.stopped{background:var(--chip);color:var(--muted)} .badge.stopped .dot{background:var(--muted)}
+  /* transient lifecycle tags (yellow/amber): model is starting up or tearing down */
+  .badge.starting,.badge.stopping{background:rgba(217,119,6,.15);color:var(--warn)} .badge.starting .dot,.badge.stopping .dot{background:var(--warn)}
   .badge.kind{background:var(--chip);color:var(--muted);font-weight:500}
   button.btn{background:var(--accent);color:var(--accent-fg);border:none;border-radius:8px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
   button.btn:hover{filter:brightness(1.05)}
@@ -334,7 +336,15 @@ function metricBlock(r, port){
   </div>`;
 }
 function statusBadge(m){
-  if(m.active) return `<span class="badge active"><span class="dot"></span>active</span>`;
+  // Transient lifecycle tags (yellow): shown while the router is spawning or
+  // tearing the model down. Alongside "active" (still the designated model —
+  // e.g. mid-restart); otherwise they take the place of running/stopped.
+  const t = (m.state === 'starting' || m.state === 'stopping') ? m.state : '';
+  if(m.active){
+    return `<span class="badge active"><span class="dot"></span>active</span>`
+      + (t ? ` <span class="badge ${t}"><span class="dot"></span>${t}</span>` : '');
+  }
+  if(t) return `<span class="badge ${t}"><span class="dot"></span>${t}</span>`;
   if(m.running) return `<span class="badge running"><span class="dot"></span>running</span>`;
   return `<span class="badge stopped"><span class="dot"></span>stopped</span>`;
 }

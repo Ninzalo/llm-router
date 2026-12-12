@@ -158,7 +158,7 @@ any time with `llm-router switch <name>` or from the dashboard.
 | **Model picker semantics** | Advertises `context_length` (clients require ≥ 64000 to accept a chat model) and injects a sensible `reasoning_effort` when the client omits it. |
 | **Chat & embedding kinds** | Embedding models are hidden from the picker but routable by name, **autostarted on boot** (clients often talk straight to their port), and never stopped by chat switching. |
 | **Idle auto-stop** | Optionally stop a model after N seconds of log silence; the router restarts it on the next request. |
-| **Web dashboard** | Browser UI for instances, models, pp/tg rates, a validated config editor, and live logs — run/stop and switch without a terminal. |
+| **Web dashboard** | Browser UI for instances, models, pp/tg rates, a validated config editor, and live logs — run/stop and switch without a terminal; status tags include transitional starting/stopping states. |
 | **Robust shutdown** | Owned backends torn down on `SIGINT`/`SIGTERM`/`SIGKILL`; orphaned process groups reaped. |
 | **HF-style naming** | Models are referenced by `repo:tag` (e.g. `unsloth/Qwen3-8B-GGUF:Q4_K_M`); the router maps names to upstream ids. |
 | **Quiet by default** | Per-instance and per-model logs go to files; the console stays clean. `llm-router watch` follows them. |
@@ -268,7 +268,9 @@ A single-page UI for running and managing the router from the browser:
 
 - **Overview** — every running instance and its configured models (the active
   one labelled), with current **and** average prompt/generation (pp/tg) rates
-  per instance and per model.
+  per instance and per model. Model status tags show `active` / `running` /
+  `stopped`, plus yellow **starting** / **stopping** tags while a model is
+  spawning or being torn down.
 - **Run / stop instances** — a **Run default instance** button starts the router
   if it isn't up, and each instance card has a **Stop** button. The dashboard is
   its own process and never auto-starts a router.

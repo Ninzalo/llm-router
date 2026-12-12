@@ -60,6 +60,9 @@ jobs:
       - name: Embedding autostart + coexistence with chat models
         run: python tests/test_embedding_coexistence.py
 
+      - name: Model starting/stopping state tags
+        run: python tests/test_status_states.py
+
       - name: Dashboard rate parser (pp/tg)
         run: python tests/test_rate_parse.py
 

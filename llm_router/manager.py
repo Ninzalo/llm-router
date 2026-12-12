@@ -39,6 +39,12 @@ class ModelManager:
         self.proc: dict[str, asyncio.subprocess.Process] = {}
         self.owned: set[str] = set()      # started (and killable) by the router
         self.external: set[str] = set()   # pre-existing, adopted, not killable
+        # Transient lifecycle state per model: "starting" (spawned, not ready
+        # yet) / "stopping" (teardown in progress). Reported via status() so
+        # the dashboard can show yellow tags; absent (= not transitioning)
+        # most of the time. Plain dict: single-key set/del are atomic under
+        # the GIL, and a lost race here is cosmetic only.
+        self.state: dict[str, str] = {}
         self.log_fds: dict[str, object] = {}
         self.active: Optional[str] = None
         self.lock = asyncio.Lock()
@@ -455,9 +461,19 @@ class ModelManager:
                     name, spec.base_url,
                 )
                 return name
-            await self._spawn(name)
-
-        if wait:
+            # Transient lifecycle state (the dashboard's yellow "starting"
+            # tag): from spawn until ready — cleared even when the start
+            # fails, so a stale tag never lingers. The adopt paths above
+            # returned early: nothing is starting there.
+            self.state[name] = "starting"
+            try:
+                await self._spawn(name)
+                if wait:
+                    await self._wait_ready(name)
+            finally:
+                self.state.pop(name, None)
+        elif wait:
+            # Already running: just (re-)confirm readiness.
             await self._wait_ready(name)
         # The idle auto-stop clock for a freshly (re)started model starts NOW,
         # when it is ready to serve — not at spawn: a model that is still
@@ -513,23 +529,30 @@ class ModelManager:
             proc = self.proc[name]
             if proc.returncode is None:
                 pid = proc.pid
-                logger.info("stopping model '%s' (pid %s)", name, pid)
+                # Transient lifecycle state (the dashboard's yellow
+                # "stopping" tag): set while the process is torn down,
+                # cleared as soon as it exited — also on failure (finally).
+                self.state[name] = "stopping"
                 try:
-                    os.killpg(os.getpgid(pid), signal.SIGTERM)
-                except Exception:
+                    logger.info("stopping model '%s' (pid %s)", name, pid)
                     try:
-                        proc.terminate()
+                        os.killpg(os.getpgid(pid), signal.SIGTERM)
                     except Exception:
-                        pass
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=self.cfg.shutdown_grace)
-                except asyncio.TimeoutError:
-                    logger.warning("model '%s' did not exit; sending SIGKILL", name)
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
                     try:
-                        os.killpg(os.getpgid(pid), signal.SIGKILL)
-                    except Exception:
-                        pass
-                    await proc.wait()
+                        await asyncio.wait_for(proc.wait(), timeout=self.cfg.shutdown_grace)
+                    except asyncio.TimeoutError:
+                        logger.warning("model '%s' did not exit; sending SIGKILL", name)
+                        try:
+                            os.killpg(os.getpgid(pid), signal.SIGKILL)
+                        except Exception:
+                            pass
+                        await proc.wait()
+                finally:
+                    self.state.pop(name, None)
             self.proc.pop(name, None)
             self.owned.discard(name)
             self._last_answered.pop(name, None)
@@ -627,6 +650,7 @@ class ModelManager:
                     "managed": name in self.owned,
                     "external": name in self.external,
                     "active": self.active == name,
+                    "state": self.state.get(name),
                     "pid": self.proc[name].pid if name in self.proc else None,
                     "log_path": os.path.join(self.cfg.log_dir, safe_filename(name) + ".log"),
                 }

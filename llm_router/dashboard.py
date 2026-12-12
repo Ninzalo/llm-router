@@ -577,6 +577,7 @@ def build_dashboard_app() -> FastAPI:
                     entry["models"].append({
                         "name": m["name"], "kind": m.get("kind"),
                         "running": m.get("running"), "active": m.get("active"),
+                        "state": m.get("state"),
                         "managed": m.get("managed"), "external": m.get("external"),
                         "pid": m.get("pid"), "port": m.get("port"),
                         "base_url": m.get("base_url"), "log_path": m.get("log_path"),

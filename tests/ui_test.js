@@ -428,6 +428,60 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("dismiss: running banner shown after instance start", (dD.querySelector("#banner").className || "").includes("run"));
   domD.window.close();
 
+  /* ---------- Scenario E: transient starting/stopping tags ---------- */
+  console.log("\nScenario E: yellow starting/stopping tags on the overview");
+  const E = makeData(true);
+  E.instances = {
+    default: { port: 18800, path: "/cfg/states.yaml", running: true },
+    instances: [{
+      port: 18800, base_url: "http://127.0.0.1:18800", reached: true, pid: 888,
+      sources: ["pidfile"], active: "m-active",
+      models: [
+        { name: "m-start", kind: "chat", external: false, port: 18123, pid: 1, active: false, running: true, state: "starting",
+          llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } },
+        { name: "m-stop", kind: "chat", external: false, port: 18124, pid: 2, active: false, running: true, state: "stopping",
+          llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } },
+        { name: "m-active", kind: "chat", external: false, port: 18125, pid: 3, active: true, running: true, state: "stopping",
+          llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } },
+        { name: "m-plain", kind: "chat", external: false, port: 18126, pid: null, active: false, running: false,
+          llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } },
+        { name: "m-weird", kind: "chat", external: false, port: 18127, pid: 5, active: false, running: true, state: "restarting",
+          llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } }
+      ]
+    }],
+    suggested_port: 18801, version: "0.1"
+  };
+  const domE = buildDom(E);
+  const dE = domE.window.document;
+  await sleep(500);
+  const rowsE = Array.from(dE.querySelectorAll("#instances table tr"));
+  const rowStart = rowsE.find(tr => tr.textContent.includes("m-start"));
+  const rowStop = rowsE.find(tr => tr.textContent.includes("m-stop"));
+  const rowActive = rowsE.find(tr => tr.textContent.includes("m-active"));
+  const rowPlain = rowsE.find(tr => tr.textContent.includes("m-plain"));
+  const rowWeird = rowsE.find(tr => tr.textContent.includes("m-weird"));
+  check("tags: m-start row rendered", !!rowStart);
+  check("tags: starting model shows 'starting' badge",
+        !!rowStart && !!rowStart.querySelector(".badge.starting")
+        && rowStart.querySelector(".badge.starting").textContent.trim() === "starting");
+  check("tags: starting model has NO 'running' badge (tag takes its place)",
+        !!rowStart && !rowStart.querySelector(".badge.running"));
+  check("tags: stopping model shows 'stopping' badge",
+        !!rowStop && !!rowStop.querySelector(".badge.stopping")
+        && rowStop.querySelector(".badge.stopping").textContent.trim() === "stopping");
+  check("tags: stopping model has NO 'running' badge",
+        !!rowStop && !rowStop.querySelector(".badge.running"));
+  check("tags: ACTIVE model mid-restart shows 'active' AND 'stopping' (alongside)",
+        !!rowActive && !!rowActive.querySelector(".badge.active")
+        && !!rowActive.querySelector(".badge.stopping"));
+  check("tags: settled model shows 'stopped', no transient tag",
+        !!rowPlain && !!rowPlain.querySelector(".badge.stopped")
+        && !rowPlain.querySelector(".badge.starting") && !rowPlain.querySelector(".badge.stopping"));
+  check("tags: unknown state falls back to 'running' (no transient badge)",
+        !!rowWeird && !!rowWeird.querySelector(".badge.running")
+        && !rowWeird.querySelector(".badge.starting") && !rowWeird.querySelector(".badge.stopping"));
+  domE.window.close();
+
   console.log(`\nRESULT: ${passes} passed, ${failures} failed`);
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error("test crashed:", e); process.exit(1); });

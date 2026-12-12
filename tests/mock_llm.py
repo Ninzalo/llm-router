@@ -142,12 +142,28 @@ if __name__ == "__main__":
                     help="sleep this long before serving (simulates a slow model load)")
     ap.add_argument("--respond-delay", type=float, default=0.0,
                     help="sleep this long before replying to each request (simulates a long generation)")
+    ap.add_argument("--term-delay", type=float, default=0.0,
+                    help="on SIGTERM, sleep this long before exiting (simulates a slow shutdown, so the router's transient 'stopping' state stays observable)")
     ap.add_argument("--log-interval", type=float, default=0.0,
                     help="write a heartbeat line to stdout every N seconds — simulates a backend that keeps logging even while no prompt is being served (the idle auto-stop must NOT key on this)")
     a = ap.parse_args()
     STATE["model"] = a.model
     if a.respond_delay:
         STATE["respond_delay"] = a.respond_delay
+    if a.term_delay > 0:
+        import os
+        import signal
+
+        @app.on_event("startup")
+        def _slow_term():
+            # Installed at server startup, AFTER uvicorn places its own SIGTERM
+            # handler: hold the signal for --term-delay seconds before exiting,
+            # so a slow shutdown (and the router's "stopping" state) is
+            # observable from the outside.
+            def _h(sig, frm):
+                time.sleep(a.term_delay)
+                os._exit(0)
+            signal.signal(signal.SIGTERM, _h)
     if a.log_interval > 0:
         import threading
 
