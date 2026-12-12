@@ -25,6 +25,7 @@ import hashlib
 import json
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -106,7 +107,32 @@ def _hash_file(path: str):
         return None
 
 
-async def _config_watcher(mgr: ModelManager, cfg: RouterConfig, poll_s: float = 1.0) -> None:
+# Config-watcher poll interval (seconds). 30s by default; overridable via
+# LLM_ROUTER_CONFIG_WATCH_INTERVAL so the test suite can exercise reload latency
+# without waiting a full interval (matches the LLM_ROUTER_* env convention used
+# for LLM_ROUTER_CONFIG / LLM_ROUTER_STATE_DIR).
+_CONFIG_WATCH_INTERVAL_ENV = "LLM_ROUTER_CONFIG_WATCH_INTERVAL"
+_CONFIG_WATCH_POLL_DEFAULT_S = 30.0
+
+
+def _watch_poll_s() -> float:
+    """Seconds between config-file hash checks (default 30, env-overridable).
+
+    A non-numeric or non-positive ``LLM_ROUTER_CONFIG_WATCH_INTERVAL`` falls back
+    to the 30s default rather than crashing the watcher.
+    """
+    raw = os.environ.get(_CONFIG_WATCH_INTERVAL_ENV)
+    if raw:
+        try:
+            val = float(raw)
+        except ValueError:
+            val = 0.0
+        if val > 0:
+            return val
+    return _CONFIG_WATCH_POLL_DEFAULT_S
+
+
+async def _config_watcher(mgr: ModelManager, cfg: RouterConfig, poll_s: float | None = None) -> None:
     """Poll the config file and live-reload it when it changes on disk.
 
     This is what makes ``add / remove / edit`` models in the config (e.g. through
@@ -115,7 +141,12 @@ async def _config_watcher(mgr: ModelManager, cfg: RouterConfig, poll_s: float = 
     the new model list. An invalid intermediate config is rejected by
     ``reload_from_file`` (the previous config is kept), so a bad edit never takes
     the router down.
+
+    Checks the file's hash every ``poll_s`` seconds (default 30 — see
+    ``_watch_poll_s``); a change is picked up on the first tick after it lands.
     """
+    if poll_s is None:
+        poll_s = _watch_poll_s()
     path = cfg.source
     if not path:
         return
@@ -291,7 +322,7 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         # process and must not survive the router's shutdown.
         await mgr.shutdown()
 
-    app = FastAPI(title="llm-router", version="1.7.0", lifespan=lifespan,
+    app = FastAPI(title="llm-router", version="1.7.1", lifespan=lifespan,
                   docs_url=None, openapi_url=None, redoc_url=None)
 
     def _authed(request: Request) -> bool:

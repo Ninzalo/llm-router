@@ -38,6 +38,10 @@ import yaml
 # this process) import the project's own deps. No-op in CI (unset there).
 os.environ.pop("PYTHONPATH", None)
 
+# Poll the config every 0.5s in this test (the production default is 30s) so the
+# reload assertions below stay fast without weakening what they verify.
+os.environ["LLM_ROUTER_CONFIG_WATCH_INTERVAL"] = "0.5"
+
 PY = sys.executable
 ROUTER_PORT = 18797          # isolated router port (not used by other suites)
 
