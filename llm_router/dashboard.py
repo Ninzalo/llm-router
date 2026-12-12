@@ -33,6 +33,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from urllib.parse import quote
 
 import httpx
 import yaml
@@ -877,6 +878,43 @@ def build_dashboard_app() -> FastAPI:
         except Exception:
             pass
         return JSONResponse({"ok": True, "stopped": pids, "sigkill": sigkill})
+
+    @app.post("/api/instances/stop-model")
+    def stop_model(req: dict):
+        """Force-stop ONE model on a running router instance.
+
+        Proxies to the instance's ``POST /admin/models/{name}/stop``: the
+        router SIGTERMs the model process it started (SIGKILL after the grace
+        period) and clears the active pointer. A model the router did not
+        start (an adopted external) is never killed by the router — the proxy
+        call is a no-op there by design. The model name is percent-encoded
+        because real names carry ``repo:tag`` slashes. (A sync ``def`` so the
+        blocking call runs in a worker thread, not on the event loop.)"""
+        if not isinstance(req, dict):
+            return JSONResponse({"error": "json body required"}, 400)
+        port = req.get("port")
+        model = req.get("model")
+        if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
+            return JSONResponse({"error": "port (int) required"}, 400)
+        if not isinstance(model, str) or not model:
+            return JSONResponse({"error": "model (str) required"}, 400)
+        inst = next((i for i in _running_instances() if i["port"] == port), None)
+        if inst is None:
+            return JSONResponse({"error": f"no running instance found on port {port}"}, 404)
+        url = f"http://{inst['host']}:{port}/admin/models/{quote(model, safe='')}/stop"
+        try:
+            r = httpx.post(url, timeout=120.0)
+        except Exception as e:
+            return JSONResponse({"error": f"instance on :{port} unreachable: {e}",
+                                 "port": port, "model": model}, 502)
+        try:
+            body = r.json()
+        except Exception:
+            body = {}
+        if r.status_code == 200:
+            return JSONResponse({"ok": True, "port": port, "model": model})
+        return JSONResponse({"error": body.get("error") or f"router returned {r.status_code}",
+                             "port": port, "model": model}, r.status_code)
 
     @app.get("/api/logs")
     async def api_logs():

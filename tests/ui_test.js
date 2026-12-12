@@ -482,6 +482,53 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         && !rowWeird.querySelector(".badge.starting") && !rowWeird.querySelector(".badge.stopping"));
   domE.window.close();
 
+  /* ---------- Scenario F: per-model force-stop button (active model only) ---------- */
+  console.log("\nScenario F: stop button only on the active model's row");
+  const F = makeData(true);
+  F.instances = {
+    default: { port: 18810, path: "/cfg/f.yaml", running: true },
+    instances: [{
+      port: 18810, base_url: "http://127.0.0.1:18810", reached: true, pid: 999,
+      sources: ["pidfile"], active: "f-active",
+      models: [
+        { name: "f-active", kind: "chat", external: false, port: 18130, pid: 1, active: true, running: true,
+          llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } },
+        { name: "f-idle", kind: "chat", external: false, port: 18131, pid: 2, active: false, running: true,
+          llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } },
+        { name: "f-ext", kind: "chat", external: true, port: 18132, pid: null, active: true, running: true,
+          llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } },
+        { name: "f-mid", kind: "chat", external: false, port: 18133, pid: 4, active: true, running: true, state: "stopping",
+          llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } },
+        { name: "f-down", kind: "chat", external: false, port: 18134, pid: null, active: false, running: false,
+          llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } }
+      ]
+    }],
+    suggested_port: 18811, version: "0.1"
+  };
+  const domF = buildDom(F);
+  const dF = domF.window.document;
+  await sleep(500);
+  const rowsF = Array.from(dF.querySelectorAll("#instances table tr"));
+  const rowOf = (n) => rowsF.find(tr => tr.textContent.includes(n));
+  const rAct = rowOf("f-active"), rIdle = rowOf("f-idle"), rExt = rowOf("f-ext"),
+        rMid = rowOf("f-mid"), rDown = rowOf("f-down");
+  check("stopbtn: active model's row has a Stop button", !!rAct && !!rAct.querySelector('[data-stop-model]'));
+  check("stopbtn: button carries the instance port + model name",
+        !!rAct && rAct.querySelector('[data-stop-model]').dataset.stopModel === "18810"
+        && rAct.querySelector('[data-stop-model]').dataset.model === "f-active");
+  check("stopbtn: non-active running model has NO button", !!rIdle && !rIdle.querySelector('[data-stop-model]'));
+  check("stopbtn: external active model has NO button (router never kills externals)",
+        !!rExt && !rExt.querySelector('[data-stop-model]'));
+  check("stopbtn: model mid-stop (state=stopping) has NO button",
+        !!rMid && !rMid.querySelector('[data-stop-model]'));
+  check("stopbtn: stopped model has NO button", !!rDown && !rDown.querySelector('[data-stop-model]'));
+  rAct.querySelector('[data-stop-model]').click();
+  await sleep(150);
+  check("stopbtn: click -> POST /api/instances/stop-model {port, model}",
+        F.calls.some(c => c.url === "/api/instances/stop-model" && c.method === "POST"
+          && c.body && c.body.port === 18810 && c.body.model === "f-active"));
+  domF.window.close();
+
   console.log(`\nRESULT: ${passes} passed, ${failures} failed`);
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error("test crashed:", e); process.exit(1); });

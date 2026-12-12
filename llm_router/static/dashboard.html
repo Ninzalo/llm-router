@@ -377,7 +377,7 @@ function renderInstance(inst){
       html += `<tr>
         <td>${m.name}</td>
         <td><span class="badge kind">${m.kind||'chat'}</span></td>
-        <td>${statusBadge(m)}${m.external?' <span class="hint">external</span>':''}${m.idle_stop_seconds?' <span class="hint">idle-stop '+m.idle_stop_seconds+'s</span>':''}</td>
+        <td>${statusBadge(m)}${m.external?' <span class="hint">external</span>':''}${m.idle_stop_seconds?' <span class="hint">idle-stop '+m.idle_stop_seconds+'s</span>':''}${(m.active&&m.running&&!m.external&&m.state!=='stopping')?` <button class="btn danger sm" data-stop-model="${inst.port}" data-model="${String(m.name).replace(/"/g,'&quot;')}" title="Force-stop this model — in-flight requests are cut off">■ Stop</button>`:''}</td>
         <td class="dim">${m.port?(':'+m.port):''}${m.pid?' · pid '+m.pid:''}</td>
         <td class="num">${fmt(llm.pp_current)}</td>
         <td class="num">${fmt(llm.tg_current)}</td>
@@ -392,6 +392,8 @@ function renderInstance(inst){
   div.innerHTML = html;
   const stopBtn=div.querySelector('[data-stop]');
   if(stopBtn) stopBtn.addEventListener('click',()=>stopInstance(inst.port));
+  div.querySelectorAll('[data-stop-model]').forEach(b=>
+    b.addEventListener('click',()=>stopModel(Number(b.dataset.stopModel), b.dataset.model, b)));
   return div;
 }
 function renderBanner(def, instances){
@@ -461,6 +463,18 @@ async function stopInstance(port){
     else showStatus($('#ovStatus'), false, res.error||'stop failed');
   }catch(e){ showStatus($('#ovStatus'), false, String(e)); }
   btns.forEach(b=>{ b.disabled=false; b.textContent='■ Stop'; });
+  refreshOverview();
+}
+async function stopModel(port, name, btn){
+  if(!confirm(`Force-stop the running model "${name}" on :${port}?\nIt is stopped immediately — in-flight requests are cut off.`)) return;
+  const b = btn || $$(`[data-stop-model="${port}"]`)[0];
+  if(b){ b.disabled=true; b.textContent='stopping…'; }
+  try{
+    const res=await jsend('/api/instances/stop-model',{port, model:name});
+    if(res.ok) showStatus($('#ovStatus'), true, `Stopped model "${name}" on :${port}.`);
+    else showStatus($('#ovStatus'), false, res.error||'stop failed');
+  }catch(e){ showStatus($('#ovStatus'), false, String(e)); }
+  if(b){ b.disabled=false; b.textContent='■ Stop'; }
   refreshOverview();
 }
 async function clearRates(){

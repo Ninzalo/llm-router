@@ -367,6 +367,33 @@ try:
     st, body = http_err(f"http://127.0.0.1:{DASH}/api/instances/stop", "POST", {"port": 18777}, timeout=10)
     check("stop no instance on port -> 404", st == 404, f"st={st} {body}")
 
+    # ---- 12c. POST /api/instances/stop-model (force-stop the active model) ----
+    print("== POST /api/instances/stop-model (qwen-local on :18590) ==")
+    st, body = http_err(f"http://127.0.0.1:{DASH}/api/instances/stop-model", "POST",
+                        {"port": ROUTER1, "model": "qwen-local"}, timeout=60)
+    smj = json.loads(body)
+    check("stop-model -> 200 ok", st == 200 and smj.get("ok") is True, f"st={st} {body}")
+    time.sleep(1.0)
+    st, body, _ = http(f"http://127.0.0.1:{ROUTER1}/admin/status", timeout=15)
+    stj = json.loads(body)
+    qm = next((m for m in stj.get("models", []) if m["name"] == "qwen-local"), {})
+    check("stop-model: router shows qwen-local NOT running", qm.get("running") is False, str(qm)[:200])
+    check("stop-model: active pointer cleared", stj.get("active") is None, str(stj.get("active")))
+    check("stop-model: qwen-local's backend port is closed",
+          isinstance(qm.get("port"), int) and not up(f"http://127.0.0.1:{qm.get('port')}/health", timeout=2),
+          str(qm.get("port")))
+    # error paths
+    st, body = http_err(f"http://127.0.0.1:{DASH}/api/instances/stop-model", "POST",
+                        {"port": ROUTER1, "model": "no-such-model"}, timeout=15)
+    check("stop-model unknown model -> 400 (router error passed through)",
+          st == 400 and "unknown model" in body, f"st={st} {body}")
+    st, body = http_err(f"http://127.0.0.1:{DASH}/api/instances/stop-model", "POST",
+                        {"port": 18777, "model": "x"}, timeout=15)
+    check("stop-model no instance on port -> 404", st == 404, f"st={st} {body}")
+    st, body = http_err(f"http://127.0.0.1:{DASH}/api/instances/stop-model", "POST",
+                        {"port": "abc", "model": "x"}, timeout=15)
+    check("stop-model non-int port -> 400", st == 400, f"st={st} {body}")
+
     # ---- 13. POST /api/run-default (should report already running) ----
     print("== POST /api/run-default (already running) ==")
     st, body, _ = http(f"http://127.0.0.1:{DASH}/api/run-default", "POST", {}, timeout=30)
