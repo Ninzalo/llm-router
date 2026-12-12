@@ -6,6 +6,7 @@ Mimics the surface the real backends expose:
     GET  /health              -> {"status":"ok"}
     GET  /v1/models           -> {"object":"list","data":[{"id":...}]}
     POST /v1/chat/completions -> echoes a canned reply; honors "stream"
+    POST /v1/embeddings       -> echoes a fixed small vector
 
 It echoes back the ``model`` field it received, so the router's model-rewrite
 can be verified end to end.
@@ -37,6 +38,22 @@ def models():
     return {
         "object": "list",
         "data": [{"id": STATE["model"], "object": "model", "created": 0, "owned_by": "mock"}],
+    }
+
+
+@app.post("/v1/embeddings")
+async def embeddings(request: Request):
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        pass
+    model = body.get("model") or STATE["model"]
+    return {
+        "object": "list",
+        "model": model,
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}],
+        "usage": {"prompt_tokens": 1, "total_tokens": 1},
     }
 
 

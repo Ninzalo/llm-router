@@ -550,23 +550,41 @@ class ModelManager:
     async def ensure_active(self, name: str) -> str:
         """Make ``name`` the active model.
 
-        Any other router-*owned* model is stopped FIRST — and completely — before
-        the target is started, so the old and new models never occupy RAM at the
-        same time (memory-safe switching on low-memory machines). Adopted
-        (external) models are never killed; if one is still up it is left running.
+        Memory-safe switching applies **within the chat kind**: any other
+        router-*owned* chat model is stopped FIRST — and completely — before
+        the target is started, so two large chat models never occupy RAM at
+        the same time. Adopted (external) models are never killed; if one is
+        still up it is left running.
 
-        Returns the model that ended up active. Normally ``name``; but if
+        Embedding models are excluded from that mutual stopping: they are
+        small, several may be configured, and clients often talk to their
+        ports DIRECTLY (bypassing the router), so nothing would ever lazily
+        start them. They coexist with chat models and with each other, are
+        autostarted on boot (see app.py), and are only stopped explicitly
+        (admin stop) or on router shutdown.
+
+        Only a CHAT model becomes "the active model" (the fallback target for
+        model-less requests, and what ``/health`` reports); an embedding model
+        is brought up on demand without stealing the active pointer.
+
+        Returns the model that ended up serving. Normally ``name``; but if
         ``name``'s port is already occupied by an external backend serving a
-        different configured model, that model becomes active instead (the
+        different configured model, that model is returned instead (the
         requested model cannot start on a busy port).
         """
         if name not in self.specs:
             raise KeyError(name)
+        spec = self.specs[name]
         async with self.lock:
-            if self.cfg.keep_inactive_stopped:
-                # Stop the old model(s) completely before bringing the new one up.
+            if self.cfg.keep_inactive_stopped and spec.kind == "chat":
+                # Memory-safe chat switching: stop the other CHAT model(s)
+                # completely before bringing this one up, so exactly one large
+                # chat model is ever in RAM. Embedding models never participate
+                # (see docstring).
                 for other in list(self.specs):
                     if other == name:
+                        continue
+                    if self.specs[other].kind != "chat":
                         continue
                     if other in self.proc and self.proc[other].returncode is None:
                         await self.stop(other)
@@ -575,14 +593,15 @@ class ModelManager:
                             "external model '%s' still running; not managed by router", other
                         )
             active = await self.start(name, wait=True)
-            self.active = active
+            if spec.kind == "chat":
+                self.active = active
+                logger.debug("active model is now '%s'", active)
             if active != name:
                 logger.warning(
                     "requested model '%s' could not be activated (its port is already "
                     "serving external model '%s'); the active model is now '%s'",
-                    name, active, active,
+                    name, active, self.active,
                 )
-            logger.debug("active model is now '%s'", active)
             return active
 
     # ------------------------------------------------------------ reporting

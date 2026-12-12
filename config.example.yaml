@@ -37,7 +37,11 @@ models:
     env: {}                  # extra KEY=VALUE environment variables for the backend process
 
   # An embedding model (optional). It is hidden from the /model picker but is
-  # still routable by the router via its name.
+  # still routable by the router via its name. Embedding models are AUTOSTARTED
+  # on boot (independent of `preload`), coexist with chat models, and are never
+  # stopped by chat switching — right for clients that talk straight to their
+  # port (e.g. honcho). They are stopped only by an explicit admin stop or on
+  # router shutdown.
   # - name: my-embed
   #   upstream_model: my-embed
   #   context_length: 8192

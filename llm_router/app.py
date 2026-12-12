@@ -5,7 +5,7 @@ provider endpoint:
 
     GET  /v1/models           -> the list of *preconfigured* models (req #2)
     POST /v1/chat/completions -> forwarded to the active model   (req #7/#8)
-    POST /v1/embeddings       -> forwarded to the active model
+    POST /v1/embeddings       -> forwarded to the model named in the request
     GET  /v1/health           -> router health
 
 Any other path under the app is transparently forwarded to the active model at
@@ -295,6 +295,38 @@ def build_app(cfg: RouterConfig) -> FastAPI:
                 "starts on the first request (or 'llm-router switch')",
                 cfg.default_model,
             )
+
+        # Embedding models are infrastructure, unlike chat models: clients
+        # often talk DIRECTLY to their port (e.g. honcho -> :8081), so no
+        # request would ever lazily start them. Autostart every embedding-kind
+        # model in the background on boot — independent of `preload`, which only
+        # governs the default CHAT model. ensure_active takes the manager lock,
+        # so this can never race a request-path start into a double spawn; if
+        # the port is already serving, the backend is adopted as external
+        # (never killed). An embedding model never becomes "the active model".
+        async def _autostart_embeddings() -> None:
+            for m in cfg.models:
+                if m.kind != "embedding":
+                    continue
+                try:
+                    served = await mgr.ensure_active(m.name)
+                    if served == m.name:
+                        logger.info(
+                            "embedding model '%s' is up at %s", m.name, m.base_url
+                        )
+                    else:
+                        logger.info(
+                            "embedding model '%s': port %s is already serving '%s' "
+                            "-> adopted as external", m.name, m.base_url, served,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(
+                        "could not start embedding model '%s': %s", m.name, e
+                    )
+
+        app.state.embedding_task = asyncio.create_task(_autostart_embeddings())
         yield
         # Stop the config watcher first so it cannot trigger a reload mid-shutdown.
         wtask = getattr(app.state, "watcher_task", None)
@@ -317,12 +349,22 @@ def build_app(cfg: RouterConfig) -> FastAPI:
                 # below would be skipped and a model that was mid-startup would be
                 # left running (orphaned) after `llm-router stop`.
                 pass
+        etask = getattr(app.state, "embedding_task", None)
+        if etask is not None and not etask.done():
+            # Same reasoning as the preload task: an embedding model may be
+            # mid-spawn. Cancel it — mgr.shutdown() below stops every owned
+            # model anyway, including one still in startup state.
+            etask.cancel()
+            try:
+                await etask
+            except (asyncio.CancelledError, Exception):
+                pass
         # ALWAYS stop every model the router started, even if the load above was
         # cancelled mid-way: a model in startup state is still a real, running
         # process and must not survive the router's shutdown.
         await mgr.shutdown()
 
-    app = FastAPI(title="llm-router", version="1.8.0", lifespan=lifespan,
+    app = FastAPI(title="llm-router", version="1.9.0", lifespan=lifespan,
                   docs_url=None, openapi_url=None, redoc_url=None)
 
     def _authed(request: Request) -> bool:

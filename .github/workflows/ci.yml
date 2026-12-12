@@ -52,6 +52,9 @@ jobs:
       - name: Safe restart on command/env change (drains in-flight, owned only)
         run: python tests/test_restart_on_command_change.py
 
+      - name: Embedding autostart + coexistence with chat models
+        run: python tests/test_embedding_coexistence.py
+
       - name: Dashboard rate parser (pg/tg)
         run: python tests/test_rate_parse.py
 

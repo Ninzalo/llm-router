@@ -96,23 +96,26 @@ check("Req1  OpenAI-compat endpoint (base_url without /v1) works",
       r.status_code == 200 and "[mock:mock-a]" in r.json()["choices"][0]["message"]["content"],
       f"status={r.status_code}")
 
-# Req 4 (switch): route to embed-local -> router must start mock-b, stop mock-a
+# Req 4 (switch): route to embed-local -> router starts mock-b. The chat model
+# (mock-a) KEEPS running: memory-safe switching applies within the chat kind,
+# and embedding models coexist with chat models (and with each other).
 body2 = {"model": "embed-local", "messages": [{"role": "user", "content": "switching"}], "stream": False}
 r = httpx.post(V1 + "/chat/completions", json=body2, timeout=20)
 content2 = r.json()["choices"][0]["message"]["content"]
 check("Req4  can change to another preconfigured model (embed-local)",
       content2.startswith("[mock:mock-b]"), f"status={r.status_code} content={content2!r}")
 
-# Req 5: only the active model runs; the other one was stopped
+# Req 5: the embedding model is up; the chat model coexists (only CHAT models
+# are mutually stopped, so exactly one chat model is ever in RAM)
 st = httpx.get(BASE + "/admin/status", timeout=5).json()
 m = {x["name"]: x for x in st["models"]}
 check("Req5  switching started the new model (mock-b up)",
       m["embed-local"]["running"] and port_up(18081), f"{m['embed-local']}")
-check("Req5  switching stopped the inactive model (mock-a down)",
-      (not port_up(18080)) and (not m["qwen-local"]["running"]),
+check("Req5  embedding activation does NOT stop the chat model (kinds coexist)",
+      port_up(18080) and m["qwen-local"]["running"],
       f"18080={port_up(18080)} status={m['qwen-local']}")
-check("Req5  exactly one model running",
-      sum(1 for x in st["models"] if x["running"]) == 1,
+check("Req5  exactly one CHAT model running (embedding coexists)",
+      sum(1 for x in st["models"] if x["running"] and x.get("kind") == "chat") == 1,
       f"running={[x['name'] for x in st['models'] if x['running']]}")
 
 # Req 4 (enforce): a non-preconfigured model is rejected

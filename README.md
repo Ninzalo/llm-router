@@ -29,7 +29,8 @@ llm-router is the missing layer:
 - **Memory-safe model switching.** One large chat model is loaded at a time.
   Switching to a different chat model *stops the current one first*, then
   waits for it to exit and free its memory before the new one loads — so you
-  never hold two big models in RAM at once.
+  never hold two big models in RAM at once. Embedding servers are exempt:
+  small, autostarted on boot, and never stopped by a chat switch.
 - **A drop-in OpenAI endpoint.** Clients speak plain OpenAI protocol against
   `http://127.0.0.1:8787/v1`. No SDKs, no glue code — just point `base_url` at
   it (Hermes, OpenWebUI, Continue, anything OpenAI-compatible).
@@ -67,7 +68,7 @@ llm-router is the missing layer:
  ┌────────────────┐                            ┌────────────────────┐
  │  splash :8080  │   ← chat model             │   llama.cpp :8081  │  ← embedding model
  │  loaded on     │     ONE in RAM at a time   │   (separate, small)│
- │  demand        │     (memory-safe switch)   │   router never stops│
+ │  demand        │     (memory-safe switch)   │   autostart+coexists│
  └────────────────┘                            └────────────────────┘
 ```
 
@@ -121,7 +122,7 @@ models:
     context_length: 64000
 
   - name: embedder
-    kind: embedding              # hidden from the picker, still routable by name
+    kind: embedding              # hidden from the picker; autostarted on boot, coexists with chat
     command: llama-server --model qwen3-embedding --host 127.0.0.1 --port 8081
     context_length: 8192
 ```
@@ -150,12 +151,12 @@ any time with `llm-router switch <name>` or from the dashboard.
 | | |
 |---|---|
 | **OpenAI-compatible proxy** | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/health` — stream and non-stream, pass-through of `temperature`, `top_p`, `max_tokens`, `stop`, tools, etc. |
-| **Memory-safe switching** | Exactly one large chat model in RAM; the previous one is stopped and *confirmed exited* before the next loads. |
+| **Memory-safe switching** | Exactly one large chat model in RAM; the previous one is stopped and *confirmed exited* before the next loads. Embedding servers coexist — kinds never stop each other. |
 | **Owned or adopted backends** | Launch + supervise a model, or adopt a server running elsewhere; adopted models are never killed by the router. |
 | **Live config reload** | Config edits (dashboard or hand-edited) apply within seconds — add/remove/edit models with no router restart. Invalid edits are rejected, never crash the router. |
 | **Safe restart on command change** | Edit a running model's startup `command`/`env` and the router restarts it in place — in-flight requests drain first, the old process is confirmed exited before the new one loads, adopted/external models are never touched. |
 | **Model picker semantics** | Advertises `context_length` (clients require ≥ 64000 to accept a chat model) and injects a sensible `reasoning_effort` when the client omits it. |
-| **Chat & embedding kinds** | Embedding models are hidden from the picker but routable by name; the router routes each request to the right backend. |
+| **Chat & embedding kinds** | Embedding models are hidden from the picker but routable by name, **autostarted on boot** (clients often talk straight to their port), and never stopped by chat switching. |
 | **Idle auto-stop** | Optionally stop a model after N seconds of log silence; the router restarts it on the next request. |
 | **Web dashboard** | Browser UI for instances, models, pp/tg rates, a validated config editor, and live logs — run/stop and switch without a terminal. |
 | **Robust shutdown** | Owned backends torn down on `SIGINT`/`SIGTERM`/`SIGKILL`; orphaned process groups reaped. |
@@ -202,10 +203,10 @@ config file's own directory.
 | `port` | `8787` | The router's public port. |
 | `api_key` | `null` | If non-empty, every `/v1` request must send `Authorization: Bearer *** |
 | `default_model` | — | Model loaded on boot (a `name` under `models:`). |
-| `preload` | `true` | Start the default model in the background on boot. |
+| `preload` | `true` | Start the default model in the background on boot. (Chat only — `kind: embedding` models are always autostarted on boot.) |
 | `startup_timeout` | `120` | Seconds to wait for the default model to become ready. |
 | `health_interval` | `1` | Seconds between readiness probes. |
-| `keep_inactive_stopped` | `true` | Don't keep non-active models running. |
+| `keep_inactive_stopped` | `true` | Stop the other chat model before a new one loads (memory-safe). Embedding models are excluded — they coexist. |
 | `log_dir` | `./logs` | Where per-instance / per-model logs are written. |
 
 ### `models:` — the backends
@@ -288,7 +289,7 @@ so exposing the router doesn't expose the dashboard.
 | `GET /v1/models` | List models (name, context length, kind). |
 | `POST /v1/chat/completions` | Chat (stream + non-stream). |
 | `POST /v1/completions` | Text completions. |
-| `POST /v1/embeddings` | Embeddings (routed to the active embedding model). |
+| `POST /v1/embeddings` | Embeddings (routed to the model named in the request). |
 | `GET /health` | Router + active-backend health. |
 
 ### Admin / lifecycle API
@@ -303,15 +304,17 @@ endpoint — the running router reloads `config.yaml` automatically.
 
 llm-router distinguishes two kinds of backends:
 
-- **Owned** — the router launched the process. It supervises it, stops it on
-  switch/shutdown, and reaps it if it orphans.
+- **Owned** — the router launched the process. It supervises it and reaps it
+  if it orphans. A chat-model switch stops the previous *chat* model; an
+  embedding model is only stopped by an explicit stop or router shutdown.
 - **Adopted** — the router detected an existing server on a configured
   `host:port` that it did *not* start (e.g. a `launchd`/`systemd` unit or
   another terminal). It routes to it but **never stops it.**
 
-This means you can safely run a small always-on embedding server under a
-service manager while letting the router own the big chat model — the router
-will never interfere with the supervised one.
+You can run your embedding server either way: under a service manager (the
+router adopts it and never interferes), or router-owned — `kind: embedding`
+models are autostarted on boot and coexist with chat models, so clients that
+talk straight to the embedding port (honcho, etc.) always find it up.
 
 **Shutdown guarantees.** On `SIGINT`/`SIGTERM`, the router stops the models it
 owns and exits. Even on `SIGKILL` (where no handler runs), owned process groups
