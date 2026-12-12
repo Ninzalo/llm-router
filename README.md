@@ -202,7 +202,7 @@ config file's own directory.
 | `host` | `127.0.0.1` | Bind address. Set `0.0.0.0` to expose on the network (**set `api_key` first** — see [Security](#security)). |
 | `port` | `8787` | The router's public port. |
 | `api_key` | `null` | If non-empty, every `/v1` request must send `Authorization: Bearer *** |
-| `default_model` | — | Model loaded on boot (a `name` under `models:`). |
+| `default_model` | — | Chat model loaded on boot (a `name` under `models:`; embedding models can't be the default). |
 | `preload` | `true` | Start the default model in the background on boot. (Chat only — `kind: embedding` models are always autostarted on boot.) |
 | `startup_timeout` | `120` | Seconds to wait for the default model to become ready. |
 | `health_interval` | `1` | Seconds between readiness probes. |

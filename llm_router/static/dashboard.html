@@ -546,11 +546,15 @@ function buildRunForm(){
     `<label class="switch"><input type="checkbox" class="runModel" value="${m.name}" checked> ${m.name} <span class="badge kind">${m.kind||'chat'}</span></label>`); });
   if(!models.length) rm.innerHTML='<span class="hint">No models in the default config. Add some in the Config tab first.</span>';
   const rd=$('#runDefault');
-  names.forEach(n=>{ rd.insertAdjacentHTML('beforeend',`<option value="${n}">${n}</option>`); });
+  // The instance's default/active model must be a chat model — embedding
+  // models can't be the default (the router keeps the active pointer on
+  // chat), so they stay out of this picker even when included above.
+  const isEmb=n=>{ const m=models.find(x=>x.name===n); return !!m && m.kind==='embedding'; };
+  names.filter(n=>!isEmb(n)).forEach(n=>{ rd.insertAdjacentHTML('beforeend',`<option value="${n}">${n}</option>`); });
   $('#runPort').value = d_suggested || '';
   $$('.runModel',f).forEach(cb=>cb.addEventListener('change', syncRunDefault));
   function syncRunDefault(){
-    const sel=$$('.runModel',f).filter(c=>c.checked).map(c=>c.value);
+    const sel=$$('.runModel',f).filter(c=>c.checked && !isEmb(c.value)).map(c=>c.value);
     const cur=rd.value; const opt=sel.map(n=>`<option value="${n}" ${n===cur?'selected':''}>${n}</option>`).join('');
     if(sel.length){ rd.innerHTML=opt; }
     else { rd.innerHTML='<option value="">(none)</option>'; }
@@ -619,9 +623,25 @@ function buildRouterForm(router){
       // label already shown in the field label above; the inline span carries no tooltip (avoids the duplicate)
       control=`<div class="switch"><input type="checkbox" data-field="${key}" ${val?'checked':''}><span>${label}</span></div>`;
     } else if(key==='default_model'){
-      const opts=models.map(m=>`<option value="${m.name}" ${m.name===val?'selected':''}>${m.name}</option>`);
-      if(val && !models.some(m=>m.name===val)) opts.unshift(`<option value="${val}" selected>${val}</option>`);
-      control=`<select data-field="${key}" data-str="1">${opts.join('')}</select>`;
+      // Embedding models are infrastructure — never the default/active chat
+      // model — so they stay out of this picker (the /v1/models picker hides
+      // them too).
+      const chat=models.filter(m=>(m.kind||'chat')!=='embedding');
+      const opts=chat.map(m=>`<option value="${m.name}" ${m.name===val?'selected':''}>${m.name}</option>`);
+      let warn='';
+      if(val && !chat.some(m=>m.name===val)){
+        if(models.some(m=>m.name===val)){
+          // The configured default IS a configured model — but an embedding
+          // one. Don't list it: show the first chat model as the would-be
+          // save value, and say so.
+          warn=` <span class="hint" style="color:var(--warn)">"${val}" is an embedding model — embedding models can't be the default. Saving will set the default to "${chat.length?chat[0].name:'(none)'}".</span>`;
+        } else {
+          // Gone from the config entirely: keep the stale value visible so a
+          // save doesn't silently rewrite it (validation will flag it).
+          opts.unshift(`<option value="${val}" selected>${val}</option>`);
+        }
+      }
+      control=`<select data-field="${key}" data-str="1">${opts.join('')}</select>${warn}`;
     } else if(['host','api_key','health_path','log_dir'].includes(key)){
       control=`<input type="text" data-field="${key}" data-str="1" value="${val==null?'':val}" placeholder="${ph}">`;
     } else {

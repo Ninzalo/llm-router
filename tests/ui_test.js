@@ -194,7 +194,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // run form
   check("run port prefilled with suggested 18591", d.querySelector("#runPort").value === "18591");
   check("run model checkboxes (2)", d.querySelectorAll("#runModels .runModel").length === 2);
-  check("run default select populated", d.querySelectorAll("#runDefault option").length === 2);
+  check("run default select populated (chat models only — embedding excluded)", d.querySelectorAll("#runDefault option").length === 1);
 
   // config tab
   const cfgRouterInputs = d.querySelectorAll("#routerForm [data-field]").length;
@@ -528,6 +528,60 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         F.calls.some(c => c.url === "/api/instances/stop-model" && c.method === "POST"
           && c.body && c.body.port === 18810 && c.body.model === "f-active"));
   domF.window.close();
+
+  /* ---------- Scenario G: embedding models excluded from the Default model pickers ---------- */
+  console.log("\nScenario G: Default model picker excludes embedding models");
+  const G = makeData(true);
+  G.config.models = [
+    { name: "g-chat-a", command: "x", upstream_model: "g-chat-a", context_length: 4096, kind: "chat" },
+    { name: "g-emb", command: "x", upstream_model: "g-emb", context_length: 4096, kind: "embedding" },
+    { name: "g-chat-c", command: "x", upstream_model: "g-chat-c", context_length: 4096, kind: "chat" }
+  ];
+  G.config.router.default_model = "g-chat-a";
+  const domG = buildDom(G);
+  const dG = domG.window.document;
+  await sleep(400);
+  const selG = dG.querySelector('#routerForm [data-field="default_model"]');
+  const valsG = Array.from(selG.options).map(o => o.value);
+  check("picker: options are the chat models only",
+        JSON.stringify(valsG) === JSON.stringify(["g-chat-a", "g-chat-c"]), JSON.stringify(valsG));
+  check("picker: embedding model absent from the list", !valsG.includes("g-emb"));
+  check("picker: configured chat default is selected", selG.value === "g-chat-a");
+  check("picker: no warning for a valid chat default",
+        !/embedding model/.test(selG.parentElement.textContent));
+  // Run Instance form: the default picker excludes embeddings too, and the
+  // include-checkbox sync keeps them out.
+  const runSel = dG.querySelector("#runDefault");
+  const runVals = Array.from(runSel.options).map(o => o.value);
+  check("run form: default picker excludes the embedding model",
+        !runVals.includes("g-emb") && runVals.includes("g-chat-a") && runVals.includes("g-chat-c"),
+        JSON.stringify(runVals));
+  const cbA = Array.from(dG.querySelectorAll("#runModels .runModel")).find(c => c.value === "g-chat-a");
+  cbA.click();   // uncheck -> change -> syncRunDefault
+  await sleep(50);
+  const runVals2 = Array.from(runSel.options).map(o => o.value);
+  check("run form: sync keeps only the checked chat models",
+        JSON.stringify(runVals2) === JSON.stringify(["g-chat-c"]), JSON.stringify(runVals2));
+  domG.window.close();
+
+  // Variant: the configured default IS an embedding model — it must not be
+  // listed; the warning explains the rewrite on save.
+  const G2 = makeData(true);
+  G2.config.models = G.config.models;
+  G2.config.router.default_model = "g-emb";
+  const domG2 = buildDom(G2);
+  const dG2 = domG2.window.document;
+  await sleep(400);
+  const selG2 = dG2.querySelector('#routerForm [data-field="default_model"]');
+  const valsG2 = Array.from(selG2.options).map(o => o.value);
+  check("picker(emb-default): embedding default NOT listed", !valsG2.includes("g-emb"), JSON.stringify(valsG2));
+  check("picker(emb-default): first chat model is the would-be save value",
+        selG2.value === "g-chat-a", String(selG2.value));
+  check("picker(emb-default): warning explains the rewrite",
+        /embedding model/.test(selG2.parentElement.textContent)
+        && /g-chat-a/.test(selG2.parentElement.textContent),
+        selG2.parentElement.textContent.slice(0, 160));
+  domG2.window.close();
 
   console.log(`\nRESULT: ${passes} passed, ${failures} failed`);
   process.exit(failures ? 1 : 0);
