@@ -11,6 +11,7 @@ routed to, but never killed by the router (it was not started by the router).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import os
 import shlex
@@ -20,7 +21,7 @@ from typing import Optional
 
 import httpx
 
-from .config import ModelSpec, RouterConfig, safe_filename
+from .config import ModelSpec, RouterConfig, load_config, safe_filename
 
 logger = logging.getLogger("llm_router.manager")
 
@@ -230,6 +231,78 @@ class ModelManager:
                             await self.stop(name)
                 except Exception as e:
                     logger.warning("idle auto-stop of model '%s' failed: %s", name, e)
+
+    # ---------------------------------------------------------- live config reload
+    async def reload_from_file(self) -> bool:
+        """Live-reload the config from disk (add/remove/edit models while running).
+
+        Re-reads and re-validates ``self.cfg.source``. On success the running
+        ``RouterConfig`` object is updated **in place** — the FastAPI closures in
+        ``app.py`` captured this very object, so ``/v1/models``, request routing,
+        and ``api_key`` auth all pick up the new values immediately — and
+        ``self.specs`` is rebuilt from the new model list.
+
+        * **added** models appear in the list and become switchable (they are not
+          auto-started);
+        * **removed** models are unlisted; any the router had started are stopped
+          to free RAM, and the active pointer is cleared if one was removed
+          (adopted/external models are never killed, only unlisted);
+        * **edited** models get their new settings (context_length,
+          reasoning_effort, kind, idle_stop_seconds, …); a running process is
+          not restarted — stop/start (or switch) it for a changed command/port.
+
+        An invalid config (e.g. a ``default_model`` that no longer exists) is
+        rejected and the previous config is kept. Returns ``True`` when the new
+        config was applied, ``False`` when it was rejected or unavailable.
+        """
+        path = self.cfg.source
+        if not path:
+            return False
+        try:
+            new_cfg = load_config(path)
+        except Exception as e:
+            logger.warning(
+                "config live-reload REJECTED — keeping the current config: %s", e
+            )
+            return False
+        async with self.lock:
+            old_specs = self.specs
+            # Update the running cfg object in place (the same object the app's
+            # request handlers closed over) so every reader sees the new values.
+            for f in dataclasses.fields(self.cfg):
+                setattr(self.cfg, f.name, getattr(new_cfg, f.name))
+            self.specs = {m.name: m for m in self.cfg.models}
+            old_names = set(old_specs)
+            new_names = set(self.specs)
+            added = [m.name for m in self.cfg.models if m.name not in old_names]
+            removed = old_names - new_names
+            changed = [
+                n for n in (new_names & old_names) if old_specs[n] != self.specs[n]
+            ]
+            # Prune removed models: stop anything the router started (free RAM),
+            # clear the active pointer, drop bookkeeping. External/adopted models
+            # are never killed by the router, so they are only unlisted.
+            for name in sorted(removed):
+                if name in self.owned:
+                    try:
+                        await self.stop(name)
+                    except Exception as e:
+                        logger.warning(
+                            "live-reload: error stopping removed model '%s': %s", name, e
+                        )
+                if self.active == name:
+                    self.active = None
+                self.external.discard(name)
+                self._last_answered.pop(name, None)
+            if added:
+                logger.info("live-reload: added model(s): %s", ", ".join(added))
+            if removed:
+                logger.info("live-reload: removed model(s): %s", ", ".join(sorted(removed)))
+            if changed:
+                logger.info("live-reload: updated model(s): %s", ", ".join(sorted(changed)))
+            if not (added or removed or changed):
+                logger.info("live-reload: config reloaded (no model-list changes)")
+        return True
 
     # ---------------------------------------------------------- lifecycle
     async def start(self, name: str, wait: bool = True) -> str:

@@ -21,6 +21,7 @@ Admin endpoints (for lifecycle control, req #3/#4/#5):
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import asyncio
 import logging
@@ -89,6 +90,49 @@ def _prepare_body(body: bytes, spec) -> bytes:
     ):
         data["reasoning_effort"] = spec.reasoning_effort
     return json.dumps(data).encode()
+
+
+def _hash_file(path: str):
+    """sha256 of a file's bytes, or ``None`` if it is absent/unreadable.
+
+    Used by the config watcher to detect on-disk changes (the dashboard writes
+    the config atomically via ``os.replace``, so a hash change always means a
+    complete new version — never a half-written file).
+    """
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+async def _config_watcher(mgr: ModelManager, cfg: RouterConfig, poll_s: float = 1.0) -> None:
+    """Poll the config file and live-reload it when it changes on disk.
+
+    This is what makes ``add / remove / edit`` models in the config (e.g. through
+    the dashboard's Config tab) take effect without a router restart: the next
+    ``GET /v1/models`` — and therefore a client's ``/model --refresh`` — reflects
+    the new model list. An invalid intermediate config is rejected by
+    ``reload_from_file`` (the previous config is kept), so a bad edit never takes
+    the router down.
+    """
+    path = cfg.source
+    if not path:
+        return
+    last = _hash_file(path)
+    while True:
+        await asyncio.sleep(poll_s)
+        h = _hash_file(path)
+        if h is None or h == last:
+            continue
+        last = h
+        logger.info("config file changed on disk -> live-reloading model list")
+        try:
+            await mgr.reload_from_file()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("config live-reload failed: %s", e)
 
 
 async def _forward(mgr: ModelManager, request: Request, model_name: str) -> Response:
@@ -169,6 +213,11 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         # Auto-stop models that go idle (per-model idle_stop_seconds) in the
         # background; it only acts on models with the setting enabled.
         mgr.start_idle_watchdog()
+        # Live-reload: watch the config file and re-apply it when it changes on
+        # disk (e.g. a model added/removed/edited through the dashboard's Config
+        # tab), so /v1/models and routing always reflect the current config with
+        # no router restart. Invalid edits are rejected (previous config kept).
+        app.state.watcher_task = asyncio.create_task(_config_watcher(mgr, cfg))
         logger.info(
             "router starting; default model '%s' (public base %s)",
             cfg.default_model, cfg.public_base_url,
@@ -216,6 +265,14 @@ def build_app(cfg: RouterConfig) -> FastAPI:
                 cfg.default_model,
             )
         yield
+        # Stop the config watcher first so it cannot trigger a reload mid-shutdown.
+        wtask = getattr(app.state, "watcher_task", None)
+        if wtask is not None and not wtask.done():
+            wtask.cancel()
+            try:
+                await wtask
+            except (asyncio.CancelledError, Exception):
+                pass
         task = getattr(app.state, "preload_task", None)
         if task is not None and not task.done():
             # The default model may still be loading (its process is already
@@ -234,7 +291,7 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         # process and must not survive the router's shutdown.
         await mgr.shutdown()
 
-    app = FastAPI(title="llm-router", version="1.6.0", lifespan=lifespan,
+    app = FastAPI(title="llm-router", version="1.7.0", lifespan=lifespan,
                   docs_url=None, openapi_url=None, redoc_url=None)
 
     def _authed(request: Request) -> bool:

@@ -113,6 +113,7 @@ llm-router dashboard     # opens http://127.0.0.1:8799 in your browser
 | **Robust stop** | `stop` stops the model even when it is still loading — a model in its startup window is a real process and is always stopped on shutdown (regression-tested). |
 | **Quiet logging** | No per-request `httpx`/`httpcore` chatter, no duplicate startup lines. Per-model logs + a router log that rotates on each `run`. |
 | **Watch** | `watch` tails the router log; `watch --llm` tails the **active model's own** log and **auto-switches** to the new model's log when the active model changes. Both require a **running** router (else `cannot reach a router …`). Ctrl+C stops the watcher, never the router. |
+| **Live config reload** | The router watches its config file and re-applies it when it changes on disk — **add / remove / edit** models (e.g. through the dashboard's Config tab) and the next `GET /v1/models` (a client's `/model --refresh`) reflects them, **no restart**. A removed model the router had started is stopped to free RAM; an invalid edit is rejected and the previous config kept, so a bad edit never takes the router down. |
 | **Web dashboard** | `llm-router dashboard` serves a self-contained web UI: running instances (each with a one-click **Stop** button) + their LLMs (active labelled), current + average pp/tg rates per instance and per LLM, a structured **and** raw-YAML config editor, live log watching with a **Watch / Stop-watching** toggle, and a dark/light theme. Opens your browser automatically (`--no-browser` to skip); Ctrl+C stops it immediately. It is its own process and **never auto-starts a router** (one-click button to start the default). |
 | **Help** | `llm-router --help` and `llm-router <cmd> --help` print a full markdown description + arguments for the command. |
 
@@ -553,6 +554,7 @@ llm-router/
     test_suite.py          # end-to-end assertions (27 checks)
     test_external_detect.py# test: router reads a model's real id from its /v1/models (20 checks)
     test_idle_stop.py      # test: per-model idle_stop_seconds auto-stop (in-flight, restart, external)
+    test_live_reload.py    # test: add/remove/edit models live-reload on a running router (no restart)
     dash_e2e.py            # dashboard backend end-to-end driver (isolated ports)
     dash_ctrlc.py          # dashboard live Ctrl+C / SSE-shutdown driver
     ui_test.js             # dashboard frontend jsdom test (111 checks; `npm ci` then `node tests/ui_test.js`)

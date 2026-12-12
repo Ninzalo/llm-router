@@ -46,6 +46,9 @@ jobs:
       - name: Idle auto-stop (idle_stop_seconds)
         run: python tests/test_idle_stop.py
 
+      - name: Live config reload (add/remove/edit models, no restart)
+        run: python tests/test_live_reload.py
+
       - name: Dashboard rate parser (pg/tg)
         run: python tests/test_rate_parse.py
 
