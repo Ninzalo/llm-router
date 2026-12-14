@@ -248,6 +248,21 @@ def main():
         check(ids == {"m1", "m3", "m4"},
               "RESTORE: valid config after a rejected one reloads", f"ids={ids}")
 
+        # --- POST /admin/reload: the dashboard's save path forces an immediate
+        # reload, so clients see new values without waiting for the watcher ---
+        write_cfg(cfg_path, [
+            m("m1", 18101, context_length=262144),
+            m("m3", 18103, context_length=65536),
+            m("m4", 18104, context_length=65536),
+        ])
+        r = httpx.post(f"http://127.0.0.1:{ROUTER_PORT}/admin/reload", timeout=5.0)
+        check(r.status_code == 200 and (r.json() or {}).get("ok") is True,
+              "ADMIN RELOAD: POST /admin/reload reports ok", r.text[:200])
+        obj = model_obj(ROUTER_PORT, "m1")
+        check((obj or {}).get("context_length") == 262144,
+              "ADMIN RELOAD: new context_length is live right after the call",
+              f"m1={obj}")
+
         # --- router still healthy (a rejected/edits reload never crashed it) ---
         code, _ = get_json(f"http://127.0.0.1:{ROUTER_PORT}/health")
         check(code == 200, "router still healthy after all reloads", f"code={code}")

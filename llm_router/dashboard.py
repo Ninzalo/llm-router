@@ -793,6 +793,26 @@ def build_dashboard_app() -> FastAPI:
         text = body.get("raw", "")
         return await asyncio.to_thread(_save_raw, text)
 
+    @app.post("/api/config/reload")
+    def api_reload_instances():
+        # Best-effort: tell every running router instance to live-reload its
+        # config file NOW (the dashboard calls this right after a config save,
+        # so clients see the new values without waiting for each router's
+        # watcher tick). Routers without the endpoint (older versions) and
+        # unreachable instances are reported in `failed`, never raised — the
+        # watcher still picks the file up on its own.
+        reloaded: list[int] = []
+        failed: list[int] = []
+        for inst in _running_instances():
+            port = inst["port"]
+            host = inst.get("host") or "127.0.0.1"
+            try:
+                r = httpx.post(f"http://{host}:{port}/admin/reload", timeout=5.0)
+                (reloaded if r.status_code == 200 else failed).append(port)
+            except Exception:
+                failed.append(port)
+        return {"ok": True, "reloaded": reloaded, "failed": failed}
+
     @app.post("/api/run-default")
     async def api_run_default():
         def _run():

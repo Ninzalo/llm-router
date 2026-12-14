@@ -277,9 +277,12 @@ A single-page UI for running and managing the router from the browser:
   chat or embedding — that force-stops just that model (in-flight requests are
   cut off; models the router didn't start are never killed). The dashboard is
   its own process and never auto-starts a router.
-- **Config editor** — edit `config.yaml` in the browser with validation; saved
-  changes are picked up by running routers via live reload (no router restart).
-  Editing a running model's `command`/`env` safely restarts that model.
+- **Config editor** — edit `config.yaml` in the browser with validation; a save
+  takes effect immediately — the dashboard pings every running router to
+  live-reload on save (the 30 s config watcher remains as a backstop), so no
+  router restart is needed and clients like `/model --refresh` see the new
+  values on their next request. Editing a running model's `command`/`env`
+  safely restarts that model.
 - **Live logs** — watch router and model logs in place.
 
 It runs on its own `dashboard.host:dashboard.port` (separate from the router),

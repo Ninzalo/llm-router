@@ -245,6 +245,13 @@ try:
         check("startup_timeout persisted", newcfg.get("router", {}).get("startup_timeout") == 42, str(newcfg.get("router", {}).get("startup_timeout")))
         check("new model persisted", any(m.get("name") == "tmp-dash-model" for m in newcfg.get("models", [])), str(len(newcfg.get("models", []))))
 
+    # ---- 8a. POST /api/config/reload — ping running routers to reload NOW ----
+    print("== POST /api/config/reload ==")
+    st, body, _ = http(f"http://127.0.0.1:{DASH}/api/config/reload", "POST", {})
+    rlj = json.loads(body)
+    check("reload ping ok", st == 200 and rlj.get("ok") is True, body)
+    check("reload ping reached the running test router", ROUTER1 in (rlj.get("reloaded") or []), body)
+
     # ---- 8b. structured save REJECTS an invalid config ----
     print("== PUT /api/config (invalid) rejected ==")
     base = read_cfg_json() or yaml.safe_load(orig_raw)

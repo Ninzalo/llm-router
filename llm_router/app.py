@@ -364,7 +364,7 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         # process and must not survive the router's shutdown.
         await mgr.shutdown()
 
-    app = FastAPI(title="llm-router", version="1.11.3", lifespan=lifespan,
+    app = FastAPI(title="llm-router", version="1.12.0", lifespan=lifespan,
                   docs_url=None, openapi_url=None, redoc_url=None)
 
     def _authed(request: Request) -> bool:
@@ -482,6 +482,16 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         except ModelNotReady as e:
             return JSONResponse({"error": str(e), "model": name}, status_code=503)
         return mgr.status()
+
+    @app.post("/admin/reload")
+    async def admin_reload(request: Request):
+        # Force an immediate live-reload of the config file. The dashboard calls
+        # this right after a config save, so clients (e.g. a `/model --refresh`)
+        # see the new values on their next request instead of waiting for the
+        # watcher's next tick (default: up to 30 s away). Invalid files are
+        # rejected by reload_from_file itself (previous config kept) -> ok:false.
+        ok = await _mgr(request).reload_from_file()
+        return {"ok": ok}
 
     @app.post("/admin/models/{name}/start")
     async def admin_start(name: str, request: Request):

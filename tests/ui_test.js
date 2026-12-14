@@ -85,6 +85,7 @@ function buildDom(data) {
         let out;
         if (method === "PUT" && url === "/api/config") out = { ok: true, path: "/cfg/dash.yaml" };
         else if (method === "PUT" && url === "/api/config/raw") out = { ok: true, path: "/cfg/dash.yaml" };
+        else if (method === "POST" && url === "/api/config/reload") out = { ok: true, reloaded: [18590], failed: [] };
         else if (url === "/api/instances") out = data.instances;
         else if (url === "/api/config") out = data.config;
         else if (url === "/api/logs") out = data.logs;
@@ -328,6 +329,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   d.querySelector("#addModelBtn").click();
   check("add model -> card count increments", d.querySelectorAll("#modelsForm .model-card").length === before + 1);
 
+  // pin: a typed context_length must round-trip into the save payload
+  const qcard = Array.from(d.querySelectorAll(".model-card")).find((c) => {
+    const hd = c.querySelector("[data-hd]"); return hd && hd.textContent === "qwen-local";
+  });
+  const ctxIn = qcard && qcard.querySelector('[data-mf="context_length"]');
+  check("config form: qwen-local card has a context_length input", !!ctxIn);
+  if (ctxIn) ctxIn.value = "999";
+
   // save structured config
   d.querySelector("#saveCfgBtn").click();
   await sleep(60);
@@ -336,7 +345,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("save -> PUT body includes dashboard", !!put && !!put.body.dashboard && put.body.dashboard.port === 18930 && put.body.dashboard.browser === false);
   check("save -> PUT body carries idle_stop_seconds=1800 on qwen-local", !!put && Array.isArray(put.body.models) && put.body.models.some(m => m.name === "qwen-local" && m.idle_stop_seconds === 1800));
   check("save -> PUT body omits idle_stop_seconds on embed-local (empty field dropped)", !!put && Array.isArray(put.body.models) && put.body.models.some(m => m.name === "embed-local" && !("idle_stop_seconds" in m)));
+  check("save -> PUT body carries the typed context_length (999) on qwen-local", !!put && Array.isArray(put.body.models) && put.body.models.some(m => m.name === "qwen-local" && m.context_length === 999));
   check("save status shown", /Saved to/.test(d.querySelector("#cfgStatus").textContent));
+  const rlCall = A.calls.find((c) => c.url === "/api/config/reload" && c.method === "POST");
+  check("save -> immediate live-reload ping to the dashboard", !!rlCall);
+  check("save status reports the triggered live-reload", /Live-reload triggered on :18590/.test(d.querySelector("#cfgStatus").textContent));
 
   // theme toggle
   const beforeTheme = d.documentElement.getAttribute("data-theme");

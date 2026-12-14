@@ -782,7 +782,20 @@ $('#saveCfgBtn').addEventListener('click', async ()=>{
   else { body={raw:$('#rawYaml').value}; url='/api/config/raw'; }
   try{
     const res=await jsend(url,body,'PUT');
-    if(res.ok){ showStatus($('#cfgStatus'),true,'Saved to '+res.path+' (a .bak backup was kept).'); await loadConfig(); }
+    if(res.ok){
+      let msg=`Saved to ${res.path} (a .bak backup was kept).`;
+      // Make the save effective immediately: ask every running router to
+      // live-reload now, so clients (e.g. hermes `/model --refresh`) see the
+      // new values on their next request instead of waiting for the watcher's
+      // next tick. Best-effort — if this ping fails, the watcher still picks
+      // the file up within its interval.
+      try{
+        const rl=await jsend('/api/config/reload',{});
+        if(rl&&rl.ok&&rl.reloaded&&rl.reloaded.length) msg+=` Live-reload triggered on :${rl.reloaded.join(', :')} — clients see the new values on their next request.`;
+      }catch(e){}
+      showStatus($('#cfgStatus'),true,msg);
+      await loadConfig();
+    }
     else showStatus($('#cfgStatus'),false,res.error||'save failed');
   }catch(e){ showStatus($('#cfgStatus'),false,String(e)); }
   btn.disabled=false;
