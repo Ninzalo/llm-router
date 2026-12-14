@@ -518,6 +518,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("stopbtn: button carries the instance port + model name",
         !!rAct && rAct.querySelector('[data-stop-model]').dataset.stopModel === "18810"
         && rAct.querySelector('[data-stop-model]').dataset.model === "f-active");
+  const btnAct = rAct && rAct.querySelector('[data-stop-model]');
+  check("stopbtn: model button is compact icon-only (no text)",
+        !!btnAct && btnAct.classList.contains('icon') && btnAct.textContent.trim() === "■");
+  check("stopbtn: instance-level stop button keeps its text label",
+        !!dF.querySelector('[data-stop]') && /Stop/.test(dF.querySelector('[data-stop]').textContent));
   check("stopbtn: ANY running router-owned model gets a button (not just the active one)",
         !!rIdle && !!rIdle.querySelector('[data-stop-model]'));
   check("stopbtn: running embedding model gets a button (it is never 'active')",
