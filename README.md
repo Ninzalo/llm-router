@@ -272,10 +272,11 @@ A single-page UI for running and managing the router from the browser:
   `stopped`, plus yellow **starting** / **stopping** tags while a model is
   spawning or being torn down.
 - **Run / stop instances** — a **Run default instance** button starts the router
-  if it isn't up, and each instance card has a **Stop** button. The active
-  model's row carries its own **Stop** button that force-stops just that model
-  (in-flight requests are cut off; models the router didn't start are never
-  killed). The dashboard is its own process and never auto-starts a router.
+  if it isn't up, and each instance card has a **Stop** button. Every running,
+  router-owned model's row carries its own **Stop** button — active or not,
+  chat or embedding — that force-stops just that model (in-flight requests are
+  cut off; models the router didn't start are never killed). The dashboard is
+  its own process and never auto-starts a router.
 - **Config editor** — edit `config.yaml` in the browser with validation; saved
   changes are picked up by running routers via live reload (no router restart).
   Editing a running model's `command`/`env` safely restarts that model.

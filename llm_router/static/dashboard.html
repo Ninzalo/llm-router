@@ -377,7 +377,7 @@ function renderInstance(inst){
       html += `<tr>
         <td>${m.name}</td>
         <td><span class="badge kind">${m.kind||'chat'}</span></td>
-        <td>${statusBadge(m)}${m.external?' <span class="hint">external</span>':''}${m.idle_stop_seconds?' <span class="hint">idle-stop '+m.idle_stop_seconds+'s</span>':''}${(m.active&&m.running&&!m.external&&m.state!=='stopping')?` <button class="btn danger sm" data-stop-model="${inst.port}" data-model="${String(m.name).replace(/"/g,'&quot;')}" title="Force-stop this model — in-flight requests are cut off">■ Stop</button>`:''}</td>
+        <td>${statusBadge(m)}${m.external?' <span class="hint">external</span>':''}${m.idle_stop_seconds?' <span class="hint">idle-stop '+m.idle_stop_seconds+'s</span>':''}${(m.running&&!m.external&&m.state!=='stopping')?` <button class="btn danger sm" data-stop-model="${inst.port}" data-model="${String(m.name).replace(/"/g,'&quot;')}" title="Force-stop this model — in-flight requests are cut off">■ Stop</button>`:''}</td>
         <td class="dim">${m.port?(':'+m.port):''}${m.pid?' · pid '+m.pid:''}</td>
         <td class="num">${fmt(llm.pp_current)}</td>
         <td class="num">${fmt(llm.tg_current)}</td>

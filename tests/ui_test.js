@@ -482,8 +482,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         && !rowWeird.querySelector(".badge.starting") && !rowWeird.querySelector(".badge.stopping"));
   domE.window.close();
 
-  /* ---------- Scenario F: per-model force-stop button (active model only) ---------- */
-  console.log("\nScenario F: stop button only on the active model's row");
+  /* ---------- Scenario F: per-model force-stop button (running router-owned models) ---------- */
+  console.log("\nScenario F: stop button on every running router-owned model");
   const F = makeData(true);
   F.instances = {
     default: { port: 18810, path: "/cfg/f.yaml", running: true },
@@ -500,6 +500,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         { name: "f-mid", kind: "chat", external: false, port: 18133, pid: 4, active: true, running: true, state: "stopping",
           llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } },
         { name: "f-down", kind: "chat", external: false, port: 18134, pid: null, active: false, running: false,
+          llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } },
+        { name: "f-emb", kind: "embedding", external: false, port: 18135, pid: 6, active: false, running: true,
           llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } }
       ]
     }],
@@ -511,12 +513,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const rowsF = Array.from(dF.querySelectorAll("#instances table tr"));
   const rowOf = (n) => rowsF.find(tr => tr.textContent.includes(n));
   const rAct = rowOf("f-active"), rIdle = rowOf("f-idle"), rExt = rowOf("f-ext"),
-        rMid = rowOf("f-mid"), rDown = rowOf("f-down");
+        rMid = rowOf("f-mid"), rDown = rowOf("f-down"), rEmb = rowOf("f-emb");
   check("stopbtn: active model's row has a Stop button", !!rAct && !!rAct.querySelector('[data-stop-model]'));
   check("stopbtn: button carries the instance port + model name",
         !!rAct && rAct.querySelector('[data-stop-model]').dataset.stopModel === "18810"
         && rAct.querySelector('[data-stop-model]').dataset.model === "f-active");
-  check("stopbtn: non-active running model has NO button", !!rIdle && !rIdle.querySelector('[data-stop-model]'));
+  check("stopbtn: ANY running router-owned model gets a button (not just the active one)",
+        !!rIdle && !!rIdle.querySelector('[data-stop-model]'));
+  check("stopbtn: running embedding model gets a button (it is never 'active')",
+        !!rEmb && !!rEmb.querySelector('[data-stop-model]'));
   check("stopbtn: external active model has NO button (router never kills externals)",
         !!rExt && !rExt.querySelector('[data-stop-model]'));
   check("stopbtn: model mid-stop (state=stopping) has NO button",
