@@ -403,6 +403,21 @@ try:
     st, body = http_err(f"http://127.0.0.1:{DASH}/api/instances/stop-model", "POST",
                         {"port": "abc", "model": "x"}, timeout=15)
     check("stop-model non-int port -> 400", st == 400, f"st={st} {body}")
+    # ---- 12d. POST /api/instances/restart (stop + start from its config) ----
+    print("== POST /api/instances/restart :18590 ==")
+    st, body = http_err(f"http://127.0.0.1:{DASH}/api/instances/restart", "POST", {"port": ROUTER1}, timeout=90)
+    rj = json.loads(body)
+    check("restart -> 200 ok", st == 200 and rj.get("ok") is True, f"st={st} {body}")
+    check("restart: instance was running (restarted=True)", rj.get("restarted") is True, str(rj)[:200])
+    check("restart: healthy again within 60s", wait_up(f"http://127.0.0.1:{ROUTER1}/health", tries=120, delay=0.5))
+    st, body, _ = http(f"http://127.0.0.1:{ROUTER1}/admin/status", timeout=15)
+    stj = json.loads(body)
+    check("restart: same config served (qwen-local present)",
+          any(m.get("name") == "qwen-local" for m in stj.get("models", [])), str(stj)[:200])
+    st, body = http_err(f"http://127.0.0.1:{DASH}/api/instances/restart", "POST", {"port": "abc"}, timeout=10)
+    check("restart non-int port -> 400", st == 400, f"st={st} {body}")
+    st, body = http_err(f"http://127.0.0.1:{DASH}/api/instances/restart", "POST", {}, timeout=10)
+    check("restart missing port -> 400", st == 400, f"st={st} {body}")
 
     # ---- 13. POST /api/run-default (should report already running) ----
     print("== POST /api/run-default (already running) ==")

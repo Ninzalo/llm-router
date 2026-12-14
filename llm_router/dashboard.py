@@ -852,29 +852,24 @@ def build_dashboard_app() -> FastAPI:
             return {"ok": False, "error": str(e)}
         return {"ok": True, "port": port, "launch_pid": pid}
 
-    @app.post("/api/instances/stop")
-    def stop_instance(req: dict):
-        """Stop ONE running router instance by port.
-
-        Sends SIGTERM (the router's graceful shutdown stops its active model),
-        waits up to the grace for it to exit, then SIGKILLs any straggler.
-        Scoped to the port: it only signals the instance whose pidfile or
-        command line carries this port, so other instances are untouched.
-        (A sync ``def`` so the blocking wait runs in a worker thread, not on
-        the event loop.)"""
-        port = req.get("port") if isinstance(req, dict) else None
-        if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
-            return JSONResponse({"error": "port (int) required"}, 400)
+    def _terminate_port(port: int):
+        """SIGTERM the router instance(s) bound to ``port`` (pidfile or command
+        line), wait up to the grace for them to exit, SIGKILL any straggler and
+        drop the pidfile. Returns ``(pids, sigkill)``; raises ``PermissionError``
+        if a pid cannot be signalled. Scoped to the port: only the instance
+        whose pidfile or command line carries this port is touched, so other
+        instances are unaffected. Shared by /api/instances/stop and
+        /api/instances/restart."""
         pids = _routers_for_port(port)
         if not pids:
-            return JSONResponse({"error": f"no running instance found on port {port}"}, 404)
+            return [], False
         for pid in pids:
             try:
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
             except PermissionError:
-                return JSONResponse({"error": f"cannot signal pid {pid} (permission)"}, 403)
+                raise
         grace = 15.0
         remaining = set(pids)
         deadline = time.time() + grace
@@ -898,7 +893,77 @@ def build_dashboard_app() -> FastAPI:
             _pid_file(port).unlink()
         except Exception:
             pass
+        return pids, sigkill
+
+    @app.post("/api/instances/stop")
+    def stop_instance(req: dict):
+        """Stop ONE running router instance by port.
+
+        Sends SIGTERM (the router's graceful shutdown stops its active model),
+        waits up to the grace for it to exit, then SIGKILLs any straggler.
+        Scoped to the port: it only signals the instance whose pidfile or
+        command line carries this port, so other instances are untouched.
+        (A sync ``def`` so the blocking wait runs in a worker thread, not on
+        the event loop.)"""
+        port = req.get("port") if isinstance(req, dict) else None
+        if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
+            return JSONResponse({"error": "port (int) required"}, 400)
+        try:
+            pids, sigkill = _terminate_port(port)
+        except PermissionError:
+            return JSONResponse({"error": f"cannot signal the instance on port {port} (permission)"}, 403)
+        if not pids:
+            return JSONResponse({"error": f"no running instance found on port {port}"}, 404)
         return JSONResponse({"ok": True, "stopped": pids, "sigkill": sigkill})
+
+    @app.post("/api/instances/restart")
+    async def api_restart_instance(request: Request):
+        """Restart ONE router instance: terminate it (the same scoped SIGTERM
+        path as /api/instances/stop), wait for the port to free, then start it
+        again from its own config with the same spawn the Run buttons use.
+        Restarting a discovered-but-dead instance simply starts it."""
+        body = await request.json()
+        try:
+            port = int(body.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not port:
+            return JSONResponse({"error": "port (int) required"}, 400)
+
+        def _do():
+            data = _gather_instances()
+            default = data.get("default") or {}
+            default_path = default.get("path") or os.fspath(resolve_config())
+            if port == default.get("port"):
+                path = default_path
+            else:
+                # an extra instance's own config (the Run Instance tab writes
+                # it with a deterministic name); else fall back to the default
+                cand = os.path.join(_state_dir(), "instances", f"instance-{port}.yaml")
+                path = cand if os.path.exists(cand) else default_path
+            was_running = any(i.get("port") == port for i in data.get("instances", []))
+            stopped, sigkill = [], False
+            if was_running:
+                try:
+                    stopped, sigkill = _terminate_port(port)
+                except PermissionError:
+                    return {"ok": False, "error": f"cannot signal the instance on port {port} (permission)"}
+                if not stopped:
+                    return {"ok": False, "error": f"cannot stop the instance on port {port}"}
+                deadline = time.time() + 10.0
+                while _port_in_use(port) and time.time() < deadline:
+                    time.sleep(0.25)
+                if _port_in_use(port):
+                    return {"ok": False, "error": f"port {port} is still in use after the stop"}
+            try:
+                launch_pid = _spawn_router(path, port, preload=None)
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+            return {"ok": True, "restarted": was_running, "port": port,
+                    "path": path, "launch_pid": launch_pid,
+                    "stopped": stopped, "sigkill": sigkill}
+
+        return JSONResponse(await asyncio.to_thread(_do))
 
     @app.post("/api/instances/stop-model")
     def stop_model(req: dict):

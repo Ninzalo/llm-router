@@ -390,6 +390,7 @@ function renderInstance(inst){
     <span class="hint">pid ${inst.pid} · ${src}</span>
     <span class="spacer"></span>
     ${inst.active? `<span class="badge active"><span class="dot"></span>active: ${inst.active}</span>` : '<span class="hint">no active model</span>'}
+    <button class="btn sm" data-restart="${inst.port}" title="Restart this router instance — stop it, then start it again from its config">⟳ Restart</button>
     <button class="btn danger sm" data-stop="${inst.port}">■ Stop</button>
   </div>`;
   rateRecent[inst.port] = inst.router_recent || [];
@@ -426,6 +427,8 @@ function renderInstance(inst){
   div.innerHTML = html;
   const stopBtn=div.querySelector('[data-stop]');
   if(stopBtn) stopBtn.addEventListener('click',()=>stopInstance(inst.port));
+  const restartBtn=div.querySelector('[data-restart]');
+  if(restartBtn) restartBtn.addEventListener('click',()=>restartInstance(inst.port));
   div.querySelectorAll('[data-stop-model]').forEach(b=>
     b.addEventListener('click',()=>stopModel(Number(b.dataset.stopModel), b.dataset.model, b)));
   return div;
@@ -497,6 +500,18 @@ async function stopInstance(port){
     else showStatus($('#ovStatus'), false, res.error||'stop failed');
   }catch(e){ showStatus($('#ovStatus'), false, String(e)); }
   btns.forEach(b=>{ b.disabled=false; b.textContent='■ Stop'; });
+  refreshOverview();
+}
+async function restartInstance(port){
+  if(!confirm(`Restart the router instance on :${port}?\nIt is stopped, then started again from its config.`)) return;
+  const btns=$$(`[data-restart="${port}"]`);
+  btns.forEach(b=>{ b.disabled=true; b.textContent='restarting…'; });
+  try{
+    const res=await jsend('/api/instances/restart',{port});
+    if(res.ok) showStatus($('#ovStatus'), true, res.restarted?`Restarted the instance on :${port} (stopped pid ${(res.stopped||[]).join(', ')}).`:`Started the instance on :${port}.`);
+    else showStatus($('#ovStatus'), false, res.error||'restart failed');
+  }catch(e){ showStatus($('#ovStatus'), false, String(e)); }
+  btns.forEach(b=>{ b.disabled=false; b.textContent='⟳ Restart'; });
   refreshOverview();
 }
 async function stopModel(port, name, btn){

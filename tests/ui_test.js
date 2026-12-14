@@ -92,6 +92,7 @@ function buildDom(data) {
         else if (url === "/api/config") out = data.config;
         else if (url === "/api/logs") out = data.logs;
         else if (url === "/api/run-default") out = { ok: true, already_running: false, port: 18590 };
+        else if (url === "/api/instances/restart") out = { ok: true, restarted: true, port: (body || {}).port, stopped: [999] };
         else if (url === "/api/run-instance") out = { ok: true, port: 18591, launch_pid: 99 };
         else if (url === "/api/rates/clear") out = { ok: true, cleared: 2 };
         else out = { ok: true };
@@ -199,6 +200,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await sleep(60);
   check("Stop -> POST /api/instances/stop {port:18590}", A.calls.some(c => c.url === "/api/instances/stop" && c.method === "POST" && c.body && c.body.port === 18590));
   check("Stop -> status shown on #ovStatus", /Stopped instance on :18590/.test(d.querySelector("#ovStatus").textContent));
+  check("running instance has a Restart button next to Stop",
+        !!d.querySelector('#instances [data-restart="18590"]')
+        && /Restart/.test(d.querySelector('#instances [data-restart="18590"]').textContent));
+  d.querySelector('#instances [data-restart="18590"]').click();
+  await sleep(150);
+  check("Restart -> POST /api/instances/restart {port:18590}",
+        A.calls.some(c => c.url === "/api/instances/restart" && c.method === "POST" && c.body && c.body.port === 18590));
+  check("Restart -> status shown on #ovStatus", /Restarted the instance on :18590/.test(d.querySelector("#ovStatus").textContent));
   // Clear-rates button (new feature) — clears all stored avg pp/tg rates
   check("Clear rates button present in Overview", !!d.querySelector("#clearRatesBtn"));
   d.querySelector("#clearRatesBtn").click();
