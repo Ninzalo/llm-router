@@ -290,6 +290,11 @@ A single-page UI for running and managing the router from the browser:
   values on their next request. Editing a running model's `command`/`env`
   safely restarts that model.
 - **Live logs** — watch router and model logs in place.
+- **Header** — **Check for updates** asks GitHub whether a newer release
+  exists (read-only — `llm-router update` applies it), and **Restart
+  dashboard** restarts the web dashboard itself: the page reconnects on the
+  new code, which is what you want right after an update (the UI is cached
+  at startup).
 
 It runs on its own `dashboard.host:dashboard.port` (separate from the router),
 so exposing the router doesn't expose the dashboard.

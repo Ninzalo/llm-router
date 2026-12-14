@@ -126,6 +126,9 @@
   <h1>llm-router <span class="sub" id="ver"></span></h1>
   <span class="sub" id="cfgpath"></span>
   <span class="spacer"></span>
+  <button class="btn ghost sm" id="checkUpdBtn" title="Check GitHub for a newer llm-router release (read-only — `llm-router update` applies it)">Check for updates</button>
+  <span class="sub" id="updStatus"></span>
+  <button class="btn sm" id="dashRestartBtn" title="Restart the web dashboard — stop it and start it again from the current config; this page reconnects on the new code"><span class="ricon">⟳</span>Restart dashboard</button>
   <button class="btn ghost sm" id="themeBtn">☾</button>
 </header>
 
@@ -250,6 +253,36 @@ function initTheme(){ let t=null; try{t=localStorage.getItem('lr-theme');}catch(
   if(!t) t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
   applyTheme(t); }
 $('#themeBtn').addEventListener('click', ()=>{ const cur=document.documentElement.getAttribute('data-theme'); applyTheme(cur==='dark'?'light':'dark'); });
+
+/* ------------------ header: update check + dashboard restart ------------------ */
+$('#checkUpdBtn').addEventListener('click', async () => {
+  const b = $('#checkUpdBtn'), s = $('#updStatus');
+  b.disabled = true; s.textContent = 'checking…';
+  try {
+    const r = await fetch('/api/update/check'); const j = await r.json();
+    if (!j.ok) s.textContent = j.error || 'update check failed';
+    else if (j.available) s.textContent = 'update available: ' + j.latest + ' — run `llm-router update`';
+    else if (j.ahead) s.textContent = 'checkout is ahead of ' + j.latest;
+    else s.textContent = 'up to date (' + (j.current || j.latest) + ')';
+  } catch (e) { s.textContent = 'update check failed: ' + e; }
+  b.disabled = false;
+});
+$('#dashRestartBtn').addEventListener('click', async () => {
+  if (!confirm('Restart the web dashboard? This page will reconnect in a few seconds.')) return;
+  const b = $('#dashRestartBtn'), label = '<span class="ricon">⟳</span>Restart dashboard';
+  b.disabled = true; b.innerHTML = '<span class="ricon">⟳</span>restarting…';
+  try { await fetch('/api/dashboard/restart', { method: 'POST' }); }
+  catch (e) { /* a connection reset here is expected — the spawn is delayed */ }
+  for (let i = 0; i < 120; i++) {           // ~60 s: die, respawn, answer /health
+    await new Promise(r => setTimeout(r, 500));
+    try {
+      const r = await fetch('/health?ts=' + Date.now()); const j = await r.json();
+      if (j && j.status === 'ok') { location.reload(); return; }
+    } catch (e) { /* still coming back up */ }
+  }
+  b.disabled = false; b.innerHTML = label;
+  $('#updStatus').textContent = 'dashboard did not come back — check the log';
+});
 $('#clearRatesBtn').addEventListener('click', ()=>clearRates());
 
 /* instance rate data for the "last rates" hover window (port -> recent rates) */

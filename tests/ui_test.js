@@ -93,6 +93,8 @@ function buildDom(data) {
         else if (url === "/api/logs") out = data.logs;
         else if (url === "/api/run-default") out = { ok: true, already_running: false, port: 18590 };
         else if (url === "/api/instances/restart") out = { ok: true, restarted: true, port: (body || {}).port, stopped: [999] };
+        else if (url === "/api/update/check") out = { ok: true, current: "1.17.0", latest: "v1.18.0", how: "GitHub release", available: true, ahead: false };
+        else if (url === "/api/dashboard/restart") out = { ok: true, restarting: true, host: "127.0.0.1", port: 18590 };
         else if (url === "/api/run-instance") out = { ok: true, port: 18591, launch_pid: 99 };
         else if (url === "/api/rates/clear") out = { ok: true, cleared: 2 };
         else out = { ok: true };
@@ -676,6 +678,34 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         && /g-chat-a/.test(selG2.parentElement.textContent),
         selG2.parentElement.textContent.slice(0, 160));
   domG2.window.close();
+
+  // ---- Header: Check-for-updates + dashboard Restart buttons. LAST block on
+  // purpose: the restart click starts a background /health poll whose fetches
+  // must not perturb any earlier call assertions.
+  const H = makeData();
+  const domH = buildDom(H);
+  const dH = domH.window.document;
+  await sleep(400);
+  check("header has Check-for-updates button", !!dH.querySelector('#checkUpdBtn'));
+  check("header has dashboard Restart button", !!dH.querySelector('#dashRestartBtn'));
+  const hbtns = Array.from(dH.querySelectorAll('header button')).map(x => x.id);
+  check("header buttons sit beside the theme toggle",
+        hbtns.includes('checkUpdBtn') && hbtns.includes('dashRestartBtn')
+        && hbtns.indexOf('themeBtn') === hbtns.length - 1
+        && hbtns.indexOf('checkUpdBtn') < hbtns.indexOf('dashRestartBtn'));
+  dH.querySelector('#checkUpdBtn').click();
+  await sleep(150);
+  check("Check for updates -> GET /api/update/check",
+        H.calls.some(c => c.url === "/api/update/check" && c.method === "GET"));
+  check("Check for updates -> status shows the newer release",
+        /update available: v1\.18\.0/.test(dH.querySelector("#updStatus").textContent));
+  dH.querySelector('#dashRestartBtn').click();
+  await sleep(150);
+  check("dashboard Restart -> POST /api/dashboard/restart",
+        H.calls.some(c => c.url === "/api/dashboard/restart" && c.method === "POST"));
+  check("dashboard Restart -> busy state on the button",
+        /restarting/.test(dH.querySelector("#dashRestartBtn").textContent));
+  domH.window.close();
 
   console.log(`\nRESULT: ${passes} passed, ${failures} failed`);
   process.exit(failures ? 1 : 0);

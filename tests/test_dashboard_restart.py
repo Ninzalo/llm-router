@@ -10,6 +10,7 @@ tests/config.dash.yaml, and ports 18950/18951. Checks:
   3. restart of a stopped dashboard: simply starts one
   4. final `dashboard stop` leaves nothing listening
 """
+import json
 import os
 import subprocess
 import sys
@@ -116,6 +117,35 @@ check("A stopped", not health(PORT) and listener_pid(PORT) is None)
 r = run("dashboard", "restart", "-c", CFG, "--port", str(PORT))
 check("restart-from-stopped rc 0", r.returncode == 0)
 check("A healthy (started from stopped)", wait_health(PORT))
+
+# --- 5. the dashboard's own restart endpoint (the header button's backend)
+def post_json(port, path, timeout=15):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="POST", data=b"")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, json.load(r)
+
+
+def get_json(port, path, timeout=25):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as r:
+        return r.status, json.load(r)
+
+
+pid_a3 = listener_pid(PORT)
+st, body = post_json(PORT, "/api/dashboard/restart")
+check("restart endpoint returns ok+restarting",
+      st == 200 and body.get("ok") and body.get("restarting"))
+pid_new = None
+for _ in range(60):
+    time.sleep(0.5)
+    p = listener_pid(PORT)
+    if p is not None and p != pid_a3 and health(PORT):
+        pid_new = p
+        break
+check("endpoint restart brought A back on a new pid", pid_new is not None)
+check("endpoint restart left B untouched",
+      listener_pid(OTHER) == pid_b and health(OTHER))
+st, body = get_json(PORT, "/api/update/check")
+check("update-check endpoint responds", st == 200 and ("current" in body or "error" in body))
 
 # --- cleanup
 run("dashboard", "stop", "-c", CFG, "--port", str(PORT))

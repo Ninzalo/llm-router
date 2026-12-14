@@ -509,6 +509,44 @@ def _routers_for_port(port: int) -> list:
     return sorted(pids)
 
 
+def _self_bind_hints():
+    """(host, port) this dashboard process was started with, best-effort from
+    its own command line — the `-d` uvicorn spawn always carries --host/--port;
+    a foreground CLI run may omit flags that equal the config defaults."""
+    host = port = None
+    argv = sys.argv
+    for i, a in enumerate(argv):
+        if a == "--host" and i + 1 < len(argv):
+            host = argv[i + 1]
+        elif a == "--port" and i + 1 < len(argv):
+            try:
+                port = int(argv[i + 1])
+            except ValueError:
+                pass
+        elif a.startswith("--host="):
+            host = a.split("=", 1)[1]
+        elif a.startswith("--port="):
+            try:
+                port = int(a.split("=", 1)[1])
+            except ValueError:
+                pass
+    return host, port
+
+
+def _dash_bind():
+    """The bind address this dashboard serves on: command-line hints first,
+    then the config's dashboard section, then the defaults."""
+    host, port = _self_bind_hints()
+    if host is None or port is None:
+        try:
+            d = load_config(str(resolve_config())).dashboard
+            host = host or d.host
+            port = port or d.port
+        except Exception:
+            pass
+    return host or "127.0.0.1", port or DEFAULT_DASH_PORT
+
+
 # -------------------------------------------------------------------- the app
 def build_dashboard_app() -> FastAPI:
     app = FastAPI(title="llm-router dashboard", docs_url=None, openapi_url=None, redoc_url=None)
@@ -731,6 +769,59 @@ def build_dashboard_app() -> FastAPI:
     @app.get("/health")
     async def health():
         return {"status": "ok", "service": "llm-router dashboard", "version": __version__}
+
+    @app.get("/api/update/check")
+    async def api_update_check():
+        """Newest GitHub release vs this checkout — the header's
+        Check-for-updates button. Read-only: never fetches, never moves the
+        checkout (`llm-router update` applies it)."""
+        def _check():
+            # Lazy import: the CLI's update helpers live in __main__ (main() is
+            # guarded, so importing it has no side effects) — one source of
+            # truth for release resolution instead of duplicating it here.
+            from llm_router import __main__ as _cli
+            repo = _cli._repo_root_for_module()
+            if repo is None:
+                return {"ok": False,
+                        "error": "this install is not an editable git checkout"}
+            tag, how = _cli._latest_release(repo)
+            if not tag:
+                return {"ok": False,
+                        "error": "could not reach GitHub and no local v* tags"}
+            data = _cli._pyproject_toml(repo)
+            cur = (data or {}).get("project", {}).get("version") if data else None
+            target = tag[1:] if tag.startswith("v") else tag
+            cv, tv = _cli._ver_tuple(cur or ""), _cli._ver_tuple(target)
+            return {"ok": True, "current": cur, "latest": tag, "how": how,
+                    "available": bool(cv and tv and cv < tv),
+                    "ahead": bool(cv and tv and cv > tv)}
+        return await asyncio.to_thread(_check)
+
+    @app.post("/api/dashboard/restart")
+    async def api_dashboard_restart():
+        """Restart THIS dashboard via the CLI's proven `dashboard restart`
+        path, scoped to our own host/port/config. The spawn is delayed so the
+        response reaches the browser first; the page polls /health and reloads
+        onto the new code."""
+        host, port = _dash_bind()
+        cmd = [sys.executable, "-m", "llm_router", "dashboard", "restart",
+               "--host", host, "--port", str(port)]
+        cfg = os.environ.get("LLM_ROUTER_CONFIG")
+        if cfg:
+            cmd += ["-c", cfg]
+
+        async def _spawn():
+            await asyncio.sleep(0.75)  # let the response out before we die
+            try:
+                with open(_state_dir() / "dashboard-restart.log", "ab") as logf:
+                    subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, start_new_session=True,
+                                     close_fds=True)
+            except Exception:
+                pass  # the page will notice the server never came back
+
+        asyncio.create_task(_spawn())
+        return {"ok": True, "restarting": True, "host": host, "port": port}
 
     @app.get("/api/instances")
     async def api_instances():

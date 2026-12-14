@@ -1386,6 +1386,10 @@ spawns a detached dashboard the supervisor would not track. Use
 
 ## What's in the UI
 
+- **Header** — **Check for updates** asks GitHub whether a newer release
+  exists (read-only; `llm-router update` applies it), and **Restart
+  dashboard** restarts the web dashboard itself — the page reconnects on
+  the new code.
 - **Overview** — running instances, their LLMs (active labelled), instance and
   per-LLM current + average pp/tg rates. A "Run default instance" button starts
   the default config's instance if it isn't already running, and each instance
