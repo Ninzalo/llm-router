@@ -150,6 +150,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         dom.window.fmtCtx(1048576) === "1M" && dom.window.fmtCtx(1572864) === "1.5M"
         && dom.window.fmtCtx(111000) === "108.4K" && dom.window.fmtCtx(512) === "512"
         && dom.window.fmtCtx(null) === "—" && dom.window.fmtCtx(0) === "—");
+  const qNameSpan = d.querySelector("#instances table tbody .mname");
+  check("model name renders in a truncating span with full-name tooltip",
+        !!qNameSpan && qNameSpan.getAttribute("title") === "qwen-local" && qNameSpan.textContent === "qwen-local");
+  check("status cell is nowrap so the stop button never wraps to a new line",
+        !!d.querySelector("#instances table td.st"));
   check("model table shows current pp 21.50", /21\.50/.test(card.textContent));
   check("model table shows avg tg 99.80", /99\.80/.test(card.textContent));
   check("router metric block present", d.querySelectorAll("#instances .metric").length === 4);
@@ -561,6 +566,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         { name: "f-down", kind: "chat", external: false, port: 18134, pid: null, active: false, running: false,
           llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } },
         { name: "f-emb", kind: "embedding", external: false, port: 18135, pid: 6, active: false, running: true,
+          llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } },
+        { name: "f-very-long-model-name-that-would-otherwise-push-the-stop-button-onto-a-wrapped-line", kind: "chat", external: false, port: 18136, pid: 7, active: false, running: true,
           llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } }
       ]
     }],
@@ -586,6 +593,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         !!rIdle && !!rIdle.querySelector('[data-stop-model]'));
   check("stopbtn: running embedding model gets a button (it is never 'active')",
         !!rEmb && !!rEmb.querySelector('[data-stop-model]'));
+  const rLong = rowOf("f-very-long");
+  check("stopbtn: long-named model's button stays in the same nowrap status cell",
+        !!rLong && !!rLong.querySelector("td.st button[data-stop-model]"));
+  const longSpan = rLong && rLong.querySelector(".mname");
+  check("long name: truncating span keeps the FULL name in its tooltip",
+        !!longSpan && longSpan.classList.contains("mname")
+        && longSpan.getAttribute("title") === "f-very-long-model-name-that-would-otherwise-push-the-stop-button-onto-a-wrapped-line");
   check("stopbtn: external active model has NO button (router never kills externals)",
         !!rExt && !rExt.querySelector('[data-stop-model]'));
   check("stopbtn: model mid-stop (state=stopping) has NO button",

@@ -41,6 +41,10 @@
   th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
   th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.04em}
   td.num{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+  /* Status cell never wraps: badge + hints + the stop button stay on one
+     line no matter how long the model name is (names truncate instead). */
+  td.st{white-space:nowrap}
+  .mname{display:inline-block;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
   .dim{color:var(--muted)}
   .badge{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;padding:2px 8px;border-radius:20px}
   .badge .dot{width:7px;height:7px;border-radius:50%}
@@ -339,6 +343,9 @@ function parseCtx(s){
   if(!isFinite(v)||v<=0) return NaN;
   return Math.round(v);
 }
+// HTML-escape a value for text content or a quoted attribute (model names
+// are user-controlled config strings).
+function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 async function jget(u){ const r=await fetch(u); if(!r.ok) throw new Error(u+' -> '+r.status); return r.json(); }
 async function jsend(u, body, method){ const r=await fetch(u,{method:method||'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); return r.json(); }
 function showStatus(el, ok, msg){ el.className='status '+(ok?'ok':'err'); el.textContent=msg; }
@@ -401,10 +408,10 @@ function renderInstance(inst){
     inst.models.forEach(m=>{
       const llm=m.llm||{};
       html += `<tr>
-        <td>${m.name}</td>
+        <td><span class="mname" title="${esc(m.name)}">${esc(m.name)}</span></td>
         <td>${fmtCtx(m.context_length)}</td>
         <td><span class="badge kind">${m.kind||'chat'}</span></td>
-        <td>${statusBadge(m)}${m.external?' <span class="hint">external</span>':''}${m.idle_stop_seconds?' <span class="hint">idle-stop '+m.idle_stop_seconds+'s</span>':''}${(m.running&&!m.external&&m.state!=='stopping')?` <button class="btn danger sm icon" data-stop-model="${inst.port}" data-model="${String(m.name).replace(/"/g,'&quot;')}" title="Force-stop this model — in-flight requests are cut off">■</button>`:''}</td>
+        <td class="st">${statusBadge(m)}${m.external?' <span class="hint">external</span>':''}${m.idle_stop_seconds?' <span class="hint">idle-stop '+m.idle_stop_seconds+'s</span>':''}${(m.running&&!m.external&&m.state!=='stopping')?` <button class="btn danger sm icon" data-stop-model="${inst.port}" data-model="${String(m.name).replace(/"/g,'&quot;')}" title="Force-stop this model — in-flight requests are cut off">■</button>`:''}</td>
         <td class="dim">${m.port?(':'+m.port):''}${m.pid?' · pid '+m.pid:''}</td>
         <td class="num">${fmt(llm.pp_current)}</td>
         <td class="num">${fmt(llm.tg_current)}</td>
