@@ -203,6 +203,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("running instance has a Restart button next to Stop",
         !!d.querySelector('#instances [data-restart="18590"]')
         && /Restart/.test(d.querySelector('#instances [data-restart="18590"]').textContent));
+  check("Restart icon rendered as a sized span (.ricon)",
+        !!d.querySelector('#instances [data-restart="18590"] .ricon'));
   d.querySelector('#instances [data-restart="18590"]').click();
   await sleep(150);
   check("Restart -> POST /api/instances/restart {port:18590}",

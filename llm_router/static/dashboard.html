@@ -61,6 +61,7 @@
   button.btn.danger{background:transparent;color:var(--bad);border:1px solid var(--bad)}
   button.btn.sm{padding:5px 10px;font-size:12px}
   button.btn.icon{padding:4px 8px;font-size:11px;line-height:1}
+  button.btn .ricon{font-size:15px;line-height:1}
   .banner{display:flex;align-items:center;gap:12px;padding:14px 16px;border:1px solid var(--line);border-radius:10px;margin-bottom:16px;background:var(--card)}
   .banner.run{border-color:var(--good)}
   .banner.stop{border-color:var(--warn)}
@@ -390,7 +391,7 @@ function renderInstance(inst){
     <span class="hint">pid ${inst.pid} · ${src}</span>
     <span class="spacer"></span>
     ${inst.active? `<span class="badge active"><span class="dot"></span>active: ${inst.active}</span>` : '<span class="hint">no active model</span>'}
-    <button class="btn sm" data-restart="${inst.port}" title="Restart this router instance — stop it, then start it again from its config">⟳ Restart</button>
+    <button class="btn sm" data-restart="${inst.port}" title="Restart this router instance — stop it, then start it again from its config"><span class="ricon">⟳</span>Restart</button>
     <button class="btn danger sm" data-stop="${inst.port}">■ Stop</button>
   </div>`;
   rateRecent[inst.port] = inst.router_recent || [];
@@ -511,7 +512,7 @@ async function restartInstance(port){
     if(res.ok) showStatus($('#ovStatus'), true, res.restarted?`Restarted the instance on :${port} (stopped pid ${(res.stopped||[]).join(', ')}).`:`Started the instance on :${port}.`);
     else showStatus($('#ovStatus'), false, res.error||'restart failed');
   }catch(e){ showStatus($('#ovStatus'), false, String(e)); }
-  btns.forEach(b=>{ b.disabled=false; b.textContent='⟳ Restart'; });
+  btns.forEach(b=>{ b.disabled=false; b.innerHTML='<span class="ricon">⟳</span>Restart'; });
   refreshOverview();
 }
 async function stopModel(port, name, btn){
