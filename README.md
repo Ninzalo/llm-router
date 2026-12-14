@@ -180,6 +180,7 @@ any time with `llm-router switch <name>` or from the dashboard.
 | `llm-router config` | Open the config in `$EDITOR` (`--print` to just show its path). |
 | `llm-router dashboard` | Web dashboard: instances, models, pp/tg rates, config editor, live logs. |
 | `llm-router dashboard restart` | Stop the running dashboard and start it again in the background (starts one if none is running). |
+| `llm-router update` | Update this checkout to the latest GitHub release (fast-forward; re-installs only if dependencies changed), then restart processes to run the new code. |
 
 Global flags: `--config P` / `--path P` (config path), `--host H` / `--port N`
 (override the bind), `--preload` / `--no-preload` (force the default model on/off

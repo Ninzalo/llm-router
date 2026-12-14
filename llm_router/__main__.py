@@ -1081,6 +1081,7 @@ transparently proxies the OpenAI API (`/v1/chat/completions`, `/v1/embeddings`,
 | `dashboard`          | web dashboard: instances, LLMs, pp/tg rates, config editor, live logs |
 | `dashboard stop`     | stop a running dashboard (the `-d` background one, or a foreground one) |
 | `dashboard restart`  | stop the running dashboard and start it again in the background (starts one if none is running) |
+| `update`             | update this checkout to the latest GitHub release (fast-forward; reinstall only if deps changed — then restart processes to run it) |
 
 Run `llm-router <command> --help` for the full markdown description + arguments
 of any command.
@@ -1550,6 +1551,206 @@ def cmd_dashboard_restart(args) -> int:
     return cmd_dashboard(args)
 
 
+# ------------------------------------------------------------------------ update
+def _git(repo: Path, *a, timeout: int = 120):
+    return subprocess.run(["git", "-C", str(repo), *a],
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def _repo_root_for_module():
+    """The checkout this install lives in (editable installs only)."""
+    import llm_router.dashboard as _d
+    p = Path(_d.__file__).resolve().parent
+    while p != p.parent:
+        if (p / ".git").exists():
+            return p
+        p = p.parent
+    return None
+
+
+def _origin_spec(repo: Path):
+    """owner/name from the origin remote, for GitHub API calls (None when the
+    remote is not GitHub — e.g. a file:// test fixture)."""
+    r = _git(repo, "remote", "get-url", "origin")
+    if r.returncode != 0:
+        return None
+    m = re.search(r"github\.com[:/]([^/]+/[^/\s]+?)(?:\.git)?\s*$", r.stdout.strip())
+    return m.group(1) if m else None
+
+
+def _latest_release(repo: Path):
+    """(tag, how) for the newest release: the GitHub API's latest release when
+    the origin is GitHub, else the highest local v* tag (post-fetch)."""
+    spec = _origin_spec(repo)
+    if spec:
+        try:
+            req = urllib.request.Request(
+                f"https://api.github.com/repos/{spec}/releases/latest",
+                headers={"Accept": "application/vnd.github+json",
+                         "User-Agent": "llm-router-update"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                tag = json.load(r).get("tag_name")
+            if tag:
+                return tag, "GitHub release"
+        except Exception:
+            pass
+    r = _git(repo, "tag", "-l", "v*", "--sort=-v:refname")
+    tags = r.stdout.split()
+    return (tags[0], "git tags") if tags else (None, "")
+
+
+def _pyproject_toml(repo: Path, rev: str | None = None):
+    """Parsed pyproject.toml — the working tree when `rev` is None, else
+    `git show <rev>:pyproject.toml`."""
+    import tomllib
+    try:
+        if rev is None:
+            return tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
+        r = _git(repo, "show", f"{rev}:pyproject.toml")
+        if r.returncode != 0:
+            return None
+        return tomllib.loads(r.stdout)
+    except Exception:
+        return None
+
+
+def _deps_key(data) -> str:
+    if not data:
+        return ""
+    proj = data.get("project") or {}
+    return json.dumps([proj.get("dependencies"), proj.get("optional-dependencies")],
+                      sort_keys=True, default=str)
+
+
+def _ver_tuple(v):
+    try:
+        return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+    except Exception:
+        return None
+
+
+def _reinstall_editable(repo: Path) -> str:
+    """Re-install the editable package after a dependency change. uv first
+    (this project's installer), pip as fallback; never fatal — the code is
+    already updated, so report and let the user finish manually."""
+    import shutil
+    uv = shutil.which("uv")
+    if uv:
+        try:
+            r = subprocess.run([uv, "pip", "install", "-e", str(repo),
+                                "--python", sys.executable],
+                               capture_output=True, text=True, timeout=600, cwd=str(repo))
+        except Exception as e:
+            return f"WARNING: reinstall failed ({e}) — run `uv pip install -e {repo}` manually"
+        if r.returncode == 0:
+            return "dependencies reinstalled (uv pip install -e .)"
+        tail = (r.stderr or r.stdout).strip().splitlines()
+        return (f"WARNING: reinstall failed ({tail[-1] if tail else 'uv error'}) — "
+                f"run `uv pip install -e {repo}` manually")
+    try:
+        if subprocess.run([sys.executable, "-m", "pip", "--version"],
+                          capture_output=True).returncode != 0:
+            raise OSError("no pip")
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-e", str(repo)],
+                           capture_output=True, text=True, timeout=600, cwd=str(repo))
+        if r.returncode == 0:
+            return "dependencies reinstalled (pip install -e .)"
+        tail = (r.stderr or r.stdout).strip().splitlines()
+        return (f"WARNING: reinstall failed ({tail[-1] if tail else 'pip error'}) — "
+                f"run `pip install -e {repo}` manually")
+    except Exception:
+        return (f"WARNING: neither uv nor pip found — reinstall manually: "
+                f"`uv pip install -e {repo}`")
+
+
+def cmd_update(args) -> int:
+    """Fetch the latest GitHub release into this checkout.
+
+    Fast-forwards the current branch to the newest release tag (detached
+    checkout only as a fallback), and re-installs the package only when
+    pyproject *dependencies* actually changed — a version bump alone needs no
+    reinstall (editable install: the checkout IS the code). Running processes
+    keep the old code until restarted; the command prints how."""
+    if getattr(args, "repo", None):
+        repo = Path(args.repo).expanduser().resolve()
+    else:
+        repo = _repo_root_for_module()
+        if repo is None:
+            _err("this install is not an editable git checkout — pass --repo PATH "
+                 "pointing at your llm-router checkout (or reinstall with `pip install -e .`)")
+            return 1
+    if not (repo / ".git").exists():
+        _err(f"{repo} is not a git checkout")
+        return 1
+
+    try:
+        f = _git(repo, "fetch", "origin", "--tags", "--quiet", timeout=180)
+        if f.returncode != 0:
+            tail = (f.stderr or "").strip().splitlines()
+            _err(f"warning: git fetch origin failed ({tail[-1] if tail else 'error'}) — "
+                 f"continuing with local refs")
+    except Exception as e:
+        _err(f"warning: git fetch origin failed ({e}) — continuing with local refs")
+
+    dirty = _git(repo, "status", "--porcelain").stdout.strip()
+    if dirty:
+        _err("working tree has uncommitted changes — commit or stash them first:")
+        for ln in dirty.splitlines()[:10]:
+            print(f"  {ln}")
+        return 1
+
+    tag, how = _latest_release(repo)
+    if not tag:
+        _err("could not determine the latest release "
+             "(GitHub API unreachable and no local v* tags)")
+        return 1
+
+    cur_data = _pyproject_toml(repo)
+    cur = (cur_data or {}).get("project", {}).get("version") if cur_data else None
+    target = tag[1:] if tag.startswith("v") else tag
+    if cur:
+        cv, tv = _ver_tuple(cur), _ver_tuple(target)
+        if cv and tv and cv >= tv:
+            rel = "ahead of" if cv > tv else "up to date with"
+            print(f"llm-router {cur} is {rel} the latest release "
+                  f"({tag} via {how}) — nothing to do")
+            return 0
+
+    old_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    m = _git(repo, "merge", "--ff-only", tag)
+    detached = False
+    if m.returncode != 0:
+        c = _git(repo, "checkout", "--quiet", tag)
+        if c.returncode != 0:
+            _err(f"could not move the checkout to {tag}:")
+            _err((m.stderr or c.stderr or "").strip())
+            return 1
+        detached = True
+    new_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    deps_changed = (_deps_key(_pyproject_toml(repo, rev=old_sha))
+                    != _deps_key(_pyproject_toml(repo, rev=new_sha)))
+    new_data = _pyproject_toml(repo)
+    new_ver = (new_data or {}).get("project", {}).get("version") if new_data else "?"
+
+    if not deps_changed:
+        install_note = "dependencies unchanged — nothing to reinstall"
+    elif getattr(args, "skip_install", False):
+        install_note = "pyproject dependencies changed but reinstall was skipped (--skip-install)"
+    else:
+        install_note = _reinstall_editable(repo)
+
+    print(f"updated llm-router {cur or '?'} -> {new_ver} ({tag} via {how})")
+    print(f"  dependencies: {install_note}")
+    if detached:
+        print(f"  note: HEAD is detached at {tag} — `git checkout main` (or your "
+              f"dev branch) to go back")
+    print("running processes keep the old code until restarted:")
+    print("  dashboard:  llm-router dashboard restart")
+    print("  router:     the dashboard's Restart button (or restart its service)")
+    return 0
+
+
 def _open_browser(url: str) -> None:
     """Best-effort open of ``url`` in the default browser (new window). Fails
     quietly on headless hosts (no browser / no display) — we just note it and
@@ -1702,6 +1903,13 @@ def main(argv=None) -> int:
     p.add_argument("dash_stop", nargs="?", default=None,
                    help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_dashboard)
+
+    p = sub.add_parser("update", help="update this checkout to the latest GitHub release (then restart processes to run it)")
+    p.add_argument("--repo", default=None,
+                   help="operate on this llm-router checkout (default: the one this install lives in)")
+    p.add_argument("--skip-install", dest="skip_install", action="store_true",
+                   help="do not reinstall dependencies even if pyproject.toml changed")
+    p.set_defaults(func=cmd_update)
 
     p = sub.add_parser("stop-model", help="stop one model via the running router")
     p.add_argument("model", help="model name")

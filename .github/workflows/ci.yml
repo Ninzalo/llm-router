@@ -70,6 +70,9 @@ jobs:
       - name: Dashboard restart CLI (scoped stop + detached start)
         run: python tests/test_dashboard_restart.py
 
+      - name: Update CLI (fake local origin, hermetic)
+        run: python tests/test_update_cli.py
+
       - name: Stop during model startup
         run: bash tests/test_stop_startup.sh
 
