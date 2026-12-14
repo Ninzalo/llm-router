@@ -219,7 +219,7 @@ unless you set them explicitly.
 | `name` | The id your client selects (and what `/v1/models` advertises). |
 | `upstream_model` | The model id sent to the backend (defaults to `name`). |
 | `command` | The full command that starts this model's OpenAI-compatible server. |
-| `context_length` | Advertised via `/v1/models`; chat models need ≥ 64000 to be selectable. |
+| `context_length` | Advertised via `/v1/models`; chat models need ≥ 64000 to be selectable. The dashboard's **Context length** field accepts shorthand (`256K`, `1.5M` — binary units) or plain tokens; the YAML always stores the parsed integer. |
 | `kind` | `chat` (default) or `embedding`. |
 | `reasoning_effort` | Default reasoning effort, injected when the client omits it. |
 | `host` / `port` | Override the bind parsed from `command`. |

@@ -363,6 +363,40 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("save -> immediate live-reload ping to the dashboard", !!rlCall);
   check("save status reports the triggered live-reload", /Live-reload triggered on :18590/.test(d.querySelector("#cfgStatus").textContent));
 
+  // shorthand context lengths: "128K"/"1.5M" save as parsed integers; an
+  // invalid entry blocks the save (no PUT) with a clear error. Note: a
+  // successful save re-renders the cards, so re-query the input each time.
+  const getCtx = () => {
+    const c = Array.from(d.querySelectorAll(".model-card")).find((x) => {
+      const hd = x.querySelector("[data-hd]"); return hd && hd.textContent === "qwen-local";
+    });
+    return c && c.querySelector('[data-mf="context_length"]');
+  };
+  getCtx().value = "128K";
+  d.querySelector("#saveCfgBtn").click();
+  await sleep(60);
+  const put2 = A.calls.filter((c) => c.url === "/api/config" && c.method === "PUT").pop();
+  check("save -> shorthand 128K saves as 131072", !!put2 && put2.body.models.some((m) => m.name === "qwen-local" && m.context_length === 131072), put2 && JSON.stringify((put2.body.models.find((m) => m.name === "qwen-local") || {}).context_length));
+  getCtx().value = "1.5M";
+  d.querySelector("#saveCfgBtn").click();
+  await sleep(60);
+  const put3 = A.calls.filter((c) => c.url === "/api/config" && c.method === "PUT").pop();
+  check("save -> shorthand 1.5M saves as 1572864", !!put3 && put3.body.models.some((m) => m.name === "qwen-local" && m.context_length === 1572864));
+  const callsBefore = A.calls.length;
+  getCtx().value = "256KK";
+  d.querySelector("#saveCfgBtn").click();
+  await sleep(60);
+  const stEl = d.querySelector("#cfgStatus");
+  check("invalid context_length -> save blocked (no PUT sent)", A.calls.length === callsBefore, `${A.calls.length - callsBefore} extra calls`);
+  check("invalid context_length -> clear error shown", /Context length on model 'qwen-local'/.test(stEl.textContent) && stEl.className.includes("err"), stEl.textContent);
+  check("parseCtx edge cases (suffixes, case, plain, empty, invalid)",
+        dom.window.parseCtx("256K") === 262144 && dom.window.parseCtx("256k") === 262144
+        && dom.window.parseCtx("111K") === 113664 && dom.window.parseCtx("1.5M") === 1572864
+        && dom.window.parseCtx("2G") === 2147483648 && dom.window.parseCtx("262144") === 262144
+        && dom.window.parseCtx("") === null
+        && Number.isNaN(dom.window.parseCtx("256KK")) && Number.isNaN(dom.window.parseCtx("-5"))
+        && Number.isNaN(dom.window.parseCtx("0")) && Number.isNaN(dom.window.parseCtx("K")));
+
   // theme toggle
   const beforeTheme = d.documentElement.getAttribute("data-theme");
   d.querySelector("#themeBtn").click();

@@ -325,6 +325,20 @@ function fmtCtx(v){
   if(n>=1024){ const x=n/1024; return (Number.isInteger(x)?x:x.toFixed(1))+'K'; }
   return String(Math.round(n));
 }
+// Parse a context-length entry: plain tokens ("262144") or binary-unit
+// shorthand ("256K", "128k", "1.5M", "2G"). '' -> null (leave the field
+// unset); anything unparseable -> NaN (the save is blocked with a clear
+// error instead of silently dropping the value).
+function parseCtx(s){
+  s=String(s==null?'':s).trim();
+  if(s==='') return null;
+  const m=/^(\d+(?:\.\d+)?)\s*([kKmMgGtT])?$/.exec(s);
+  if(!m) return NaN;
+  const mult={k:1024,m:1048576,g:1073741824,t:1099511627776}[(m[2]||'').toLowerCase()]||1;
+  const v=Number(m[1])*mult;
+  if(!isFinite(v)||v<=0) return NaN;
+  return Math.round(v);
+}
 async function jget(u){ const r=await fetch(u); if(!r.ok) throw new Error(u+' -> '+r.status); return r.json(); }
 async function jsend(u, body, method){ const r=await fetch(u,{method:method||'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); return r.json(); }
 function showStatus(el, ok, msg){ el.className='status '+(ok?'ok':'err'); el.textContent=msg; }
@@ -609,7 +623,7 @@ const FIELD_PH={
   'm.upstream_model':'(optional, defaults to Name)',
   'm.startup_timeout':'(optional, default 600)',
   'm.health_path':'(optional, e.g. /health)',
-  'm.context_length':'(optional, e.g. 131072)',
+  'm.context_length':'(e.g. 256K or 262144)',
   'm.idle_stop_seconds':'(optional, e.g. 1800)',
 };
 const ROUTER_FIELDS=[
@@ -690,7 +704,7 @@ function modelFields(){
     ['upstream_model','Upstream model','','text'],
     ['startup_timeout','Startup timeout (s)','Seconds this model backend gets to finish loading before the router gives up waiting for it. Raise for large models or slow disks.','num'],
     ['health_path','Health path','Readiness endpoint path for this model backend, overriding the router-level Health path (e.g. /health for llama.cpp).','text'],
-    ['context_length','Context length','','num'],
+    ['context_length','Context length','Context window advertised to clients (e.g. via /model --refresh). Accepts plain tokens (262144) or shorthand with K/M/G/T suffixes in binary units (256K, 1.5M) — the config always stores the parsed integer.','ctx'],
     ['idle_stop_seconds','Idle stop (s)','Seconds of inactivity (no new lines in the model\'s own log) after which the router stops this model to free RAM. The next request starts it again automatically. Only models the router itself started are ever auto-stopped; an already-running external backend is never touched. Leave empty to disable.','num'],
     ['reasoning_effort','Reasoning effort','','select'],
     ['kind','Kind','','kind'],
@@ -716,8 +730,10 @@ function modelCard(m){
       control=`<select data-mf="${key}">`+opts.map(o=>`<option value="${o}" ${o===(val||'')?'selected':''}>${o||'auto'}</option>`).join('')+'</select>';
     } else if(type==='kind'){
       control=`<select data-mf="${key}"><option value="chat" ${val==='chat'?'selected':''}>chat</option><option value="embedding" ${val==='embedding'?'selected':''}>embedding</option></select>`;
-    } else if(type==='num'){
+    } else if(type==='num') {
       control=`<input type="number" data-mf="${key}" data-num="1" value="${val==null?'':val}" placeholder="${ph}">`;
+    } else if(type==='ctx') {
+      control=`<input type="text" data-mf="${key}" data-ctx="1" value="${val==null?'':val}" placeholder="${ph}">`;
     } else {
       control=`<input type="text" data-mf="${key}" data-str="1" value="${val==null?'':val}" placeholder="${ph}">`;
     }
@@ -755,6 +771,13 @@ function collectStructured(){
       if(k==='env') return;
       let v;
       if(el.dataset.num==='1'){ v=(el.value===''?null:Number(el.value)); }
+      else if(el.dataset.ctx==='1'){
+        v=parseCtx(el.value);
+        if(Number.isNaN(v)){
+          const nm=card.querySelector('[data-mf=name]');
+          throw new Error(`Context length on model '${nm?nm.value:'?'}': "${el.value}" is not a number — use plain tokens (262144) or K/M shorthand (256K, 1.5M)`);
+        }
+      }
       else { v=(el.value===''?null:el.value); }
       m[k]=v;
     });
@@ -790,9 +813,13 @@ $$('.mode-toggle button').forEach(b=>b.addEventListener('click',()=>{
 $('#saveCfgBtn').addEventListener('click', async ()=>{
   const btn=$('#saveCfgBtn'); btn.disabled=true;
   let body, url;
-  if(cfgMode==='structured'){ body=collectStructured(); url='/api/config'; }
-  else { body={raw:$('#rawYaml').value}; url='/api/config/raw'; }
   try{
+    // collection lives INSIDE the try: a validation throw from
+    // collectStructured (e.g. an unparseable context length) must surface
+    // as a visible error status, not an uncaught rejection that silently
+    // aborts the save.
+    if(cfgMode==='structured'){ body=collectStructured(); url='/api/config'; }
+    else { body={raw:$('#rawYaml').value}; url='/api/config/raw'; }
     const res=await jsend(url,body,'PUT');
     if(res.ok){
       let msg=`Saved to ${res.path} (a .bak backup was kept).`;
