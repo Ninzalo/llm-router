@@ -67,6 +67,9 @@ jobs:
       - name: Dashboard Ctrl-C shutdown
         run: python tests/dash_ctrlc.py
 
+      - name: Dashboard restart CLI (scoped stop + detached start)
+        run: python tests/test_dashboard_restart.py
+
       - name: Stop during model startup
         run: bash tests/test_stop_startup.sh
 

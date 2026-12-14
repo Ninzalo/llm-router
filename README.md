@@ -179,6 +179,7 @@ any time with `llm-router switch <name>` or from the dashboard.
 | `llm-router check` | Validate the config and print the resolved specs (no server). |
 | `llm-router config` | Open the config in `$EDITOR` (`--print` to just show its path). |
 | `llm-router dashboard` | Web dashboard: instances, models, pp/tg rates, config editor, live logs. |
+| `llm-router dashboard restart` | Stop the running dashboard and start it again in the background (starts one if none is running). |
 
 Global flags: `--config P` / `--path P` (config path), `--host H` / `--port N`
 (override the bind), `--preload` / `--no-preload` (force the default model on/off
@@ -261,7 +262,8 @@ If you set `router.api_key`, send it as a Bearer token
 ## Web dashboard
 
 ```bash
-llm-router dashboard        # opens http://127.0.0.1:8799
+llm-router dashboard           # opens http://127.0.0.1:8799
+llm-router dashboard restart   # stop the running one, start it again in the background
 ```
 
 A single-page UI for running and managing the router from the browser:

@@ -1080,6 +1080,7 @@ transparently proxies the OpenAI API (`/v1/chat/completions`, `/v1/embeddings`,
 | `config`             | open the config in `$EDITOR` (`--print` to just show its path) |
 | `dashboard`          | web dashboard: instances, LLMs, pp/tg rates, config editor, live logs |
 | `dashboard stop`     | stop a running dashboard (the `-d` background one, or a foreground one) |
+| `dashboard restart`  | stop the running dashboard and start it again in the background (starts one if none is running) |
 
 Run `llm-router <command> --help` for the full markdown description + arguments
 of any command.
@@ -1355,6 +1356,7 @@ The dashboard is its **own process** and **never auto-starts a router** — use 
 
     llm-router dashboard [--host H] [--port N] [-c CONFIG] [-d|--detached] [--no-browser]
     llm-router dashboard stop [--port N]
+    llm-router dashboard restart [--port N] [-c CONFIG]
 
 ## Arguments
 
@@ -1367,10 +1369,18 @@ The dashboard is its **own process** and **never auto-starts a router** — use 
 | `--no-browser`      | don't auto-open the browser this run (overrides `dashboard.browser` in config) |
 | `stop`              | stop a running dashboard (the `-d` one and any foreground one) |
 | `stop --port N`     | stop only the dashboard on port N (the safe, scoped form for scripts/tests) |
+| `restart`           | stop the running dashboard, then start it again in the background (starts one if none runs; never opens a browser) |
+| `restart --port N`  | restart only the dashboard on port N (dashboards on other ports are untouched) |
 
 By default `llm-router dashboard` runs in the **foreground** and **Ctrl+C** stops
 it, and it **opens the dashboard in your default browser** (new window). With `-d`
-it starts in the background; `llm-router dashboard stop` stops it. Use
+it starts in the background; `llm-router dashboard stop` stops it and
+`llm-router dashboard restart` stops it and starts it again in the background
+(with the current config's host/port, never opening a browser — an open tab
+reconnects on refresh; handy after an update, since the UI is cached at
+startup). Under a supervisor (launchd/systemd) restart it through the
+supervisor instead (`launchctl kickstart -k gui/$UID/<label>`) — this command
+spawns a detached dashboard the supervisor would not track. Use
 `--no-browser` to skip the automatic browser open (handy over SSH).
 
 ## What's in the UI
@@ -1417,7 +1427,7 @@ def _is_dashboard_process(cmd: str) -> bool:
     dashboard` CLI in the foreground (uvicorn in-process), or the
     `uvicorn llm_router.dashboard:dashboard_app` child spawned by `-d`. A
     shell/grep whose text merely mentions it is NOT counted, and the transient
-    `dashboard stop` invocation itself is excluded."""
+    `dashboard stop`/`restart` invocations themselves are excluded."""
     argv = cmd.split()
     if not argv:
         return False
@@ -1426,7 +1436,7 @@ def _is_dashboard_process(cmd: str) -> bool:
         return False
     if re.search(r"uvicorn\s+llm_router\.dashboard\b", cmd):
         return True
-    if re.search(r"(llm_router|llm-router)\s+dashboard\s+stop\b", cmd):
+    if re.search(r"(llm_router|llm-router)\s+dashboard\s+(?:stop|restart)\b", cmd):
         return False
     if re.search(r"(llm_router|llm-router)\s+dashboard\b", cmd):
         return True
@@ -1508,6 +1518,38 @@ def cmd_dashboard_stop(args) -> int:
     return 0
 
 
+def cmd_dashboard_restart(args) -> int:
+    """Restart the dashboard: stop the running one (the `-d` background one or
+    a foreground one, scoped to `--port` when given), then start it again in
+    the background.
+
+    The new server binds the CURRENT config's host/port (or `--host`/`--port`
+    overrides) — a restart never silently reuses stale launch flags. If no
+    dashboard is running, a restart simply starts one. It never opens a
+    browser: an already-open tab reconnects on refresh."""
+    rc = cmd_dashboard_stop(args)
+    if rc != 0:
+        return rc
+    from .dashboard import DEFAULT_DASH_PORT
+    cfg_path = resolve_config(args.config)
+    try:
+        _dash = load_config(os.fspath(cfg_path)).dashboard
+    except Exception:
+        _dash = None
+    host = args.host or (_dash.host if _dash else "127.0.0.1")
+    port = args.port or (_dash.port if _dash else DEFAULT_DASH_PORT)
+    deadline = time.time() + 10.0
+    while not _port_free(host, port) and time.time() < deadline:
+        time.sleep(0.25)
+    if not _port_free(host, port):
+        _err(f"port {port} is still in use after the stop; cannot restart")
+        return 1
+    args.detached = True
+    args.no_browser = True
+    args.dash_stop = None  # fall through to the serve path, not back into dispatch
+    return cmd_dashboard(args)
+
+
 def _open_browser(url: str) -> None:
     """Best-effort open of ``url`` in the default browser (new window). Fails
     quietly on headless hosts (no browser / no display) — we just note it and
@@ -1524,8 +1566,11 @@ def _open_browser(url: str) -> None:
 def cmd_dashboard(args) -> int:
     """Serve the web dashboard. Foreground by default (Ctrl+C stops it);
     `-d`/`--detached` runs it in the background. `dashboard stop` stops it."""
-    if getattr(args, "dash_stop", None) == "stop":
+    dash_cmd = getattr(args, "dash_stop", None)
+    if dash_cmd == "stop":
         return cmd_dashboard_stop(args)
+    if dash_cmd == "restart":
+        return cmd_dashboard_restart(args)
     from .dashboard import dashboard_app, DEFAULT_DASH_PORT
     cfg_path = resolve_config(args.config)
     # Dashboard defaults come from the config's `dashboard:` section (host/port/
@@ -1644,7 +1689,7 @@ def main(argv=None) -> int:
     p.add_argument("--config", "-c", default=None)
     p.set_defaults(func=cmd_stop)
 
-    p = sub.add_parser("dashboard", help="web dashboard (Ctrl+C stops; -d for background; `dashboard stop` to stop it)")
+    p = sub.add_parser("dashboard", help="web dashboard (Ctrl+C stops; -d for background; `dashboard stop`/`restart` to manage it)")
     p.add_argument("--host", default=None,
                    help="dashboard bind host (default: dashboard.host in config, else 127.0.0.1)")
     p.add_argument("--port", type=int, default=None,
