@@ -28,8 +28,10 @@ function makeData(running) {
         ],
         models: [
           { name: "qwen-local", kind: "chat", external: true, port: 18501, pid: 111, active: true, running: true,
+            context_length: 262144,
             llm: { pp_current: 21.5, tg_current: 101.2, pp_avg: 22.1, tg_avg: 99.8 } },
           { name: "embed-local", kind: "embedding", external: true, port: 18502, pid: 222, active: false, running: false,
+            context_length: 4096,
             llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } }
         ]
       }],
@@ -138,6 +140,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("card shows :18590", /:18590/.test(card.textContent));
   check("card shows active model qwen-local", /active: qwen-local/.test(card.textContent));
   check("model table has qwen-local row", /qwen-local/.test(d.querySelector("#instances table").textContent));
+  const thsA = Array.from(d.querySelectorAll("#instances table th")).map((t) => t.textContent);
+  check("context column sits right of the model name", thsA[0] === "Model" && thsA[1] === "Context", JSON.stringify(thsA));
+  const rowQ = Array.from(d.querySelectorAll("#instances table tbody tr")).find((tr) => /qwen-local/.test(tr.textContent));
+  const rowE = Array.from(d.querySelectorAll("#instances table tbody tr")).find((tr) => /embed-local/.test(tr.textContent));
+  check("context cell shortened from config (262144 -> 256K)", !!rowQ && rowQ.children[1].textContent === "256K", rowQ && rowQ.children[1].textContent);
+  check("context cell shortened (4096 -> 4K)", !!rowE && rowE.children[1].textContent === "4K", rowE && rowE.children[1].textContent);
+  check("fmtCtx edge cases (M suffix, decimals, small, null)",
+        dom.window.fmtCtx(1048576) === "1M" && dom.window.fmtCtx(1572864) === "1.5M"
+        && dom.window.fmtCtx(111000) === "108.4K" && dom.window.fmtCtx(512) === "512"
+        && dom.window.fmtCtx(null) === "—" && dom.window.fmtCtx(0) === "—");
   check("model table shows current pp 21.50", /21\.50/.test(card.textContent));
   check("model table shows avg tg 99.80", /99\.80/.test(card.textContent));
   check("router metric block present", d.querySelectorAll("#instances .metric").length === 4);

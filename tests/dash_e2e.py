@@ -158,6 +158,9 @@ try:
     check("instance active==qwen-local", i1.get("active") == "qwen-local", str(i1.get("active")))
     check("instance has router_log", bool(i1.get("router_log")), str(i1.get("router_log")))
     models1 = {m["name"]: m for m in i1.get("models", [])}
+    check("instance model entry carries the config context_length",
+          models1.get("qwen-local", {}).get("context_length") == 131072,
+          str(models1.get("qwen-local", {})))
     check("models include qwen-local", "qwen-local" in models1, str(list(models1)))
     check("models include embed-local (config)", "embed-local" in models1, str(list(models1)))
     q1 = models1.get("qwen-local", {})

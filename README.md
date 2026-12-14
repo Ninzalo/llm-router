@@ -267,7 +267,8 @@ llm-router dashboard        # opens http://127.0.0.1:8799
 A single-page UI for running and managing the router from the browser:
 
 - **Overview** — every running instance and its configured models (the active
-  one labelled), with current **and** average prompt/generation (pp/tg) rates
+  one labelled), each with its configured context length (shortened, e.g.
+  `256K`), current **and** average prompt/generation (pp/tg) rates
   per instance and per model. Model status tags show `active` / `running` /
   `stopped`, plus yellow **starting** / **stopping** tags while a model is
   spawning or being torn down.
