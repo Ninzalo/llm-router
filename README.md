@@ -294,7 +294,8 @@ A single-page UI for running and managing the router from the browser:
   exists (read-only — `llm-router update` applies it), and **Restart
   dashboard** restarts the web dashboard itself: the page reconnects on the
   new code, which is what you want right after an update (the UI is cached
-  at startup).
+  at startup). Under launchd it delegates to the supervisor's respawn
+  instead of spawning a duplicate.
 
 It runs on its own `dashboard.host:dashboard.port` (separate from the router),
 so exposing the router doesn't expose the dashboard.

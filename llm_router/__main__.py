@@ -664,6 +664,33 @@ def _pid_cmdline_port(pid: int):
     return _cmdline_port(out)
 
 
+def _pid_cmdline(pid: int) -> str:
+    """Full command line of a pid ("" when unknown)."""
+    try:
+        return subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "command="], text=True).strip()
+    except Exception:
+        return ""
+
+
+def _port_listeners(port: int) -> list:
+    """PIDs currently LISTENING on `port` (lsof) — ground truth for who holds
+    the port, no matter how the process was started (a launchd service form
+    carries no --port in its command line)."""
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-nP", "-tiTCP:%d" % port, "-sTCP:LISTEN"],
+            text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return []
+    pids, seen = [], set()
+    for x in out.split():
+        if x.isdigit() and int(x) not in seen:
+            seen.add(int(x))
+            pids.append(int(x))
+    return pids
+
+
 def _collect_watch_pids(port: int | None) -> list:
     """PIDs of running `watch` / `watch --llm` tailers (other terminal tabs).
     Only real python/llm-router `watch` processes count (see _is_watch_process).
@@ -1379,9 +1406,10 @@ it starts in the background; `llm-router dashboard stop` stops it and
 `llm-router dashboard restart` stops it and starts it again in the background
 (with the current config's host/port, never opening a browser — an open tab
 reconnects on refresh; handy after an update, since the UI is cached at
-startup). Under a supervisor (launchd/systemd) restart it through the
-supervisor instead (`launchctl kickstart -k gui/$UID/<label>`) — this command
-spawns a detached dashboard the supervisor would not track. Use
+startup). Under a supervisor (launchd/systemd) a restart detects the
+supervisor's respawn and delegates to it — no duplicate process;
+`launchctl kickstart -k gui/$UID/<label>` remains the supervisor-native
+alternative. Use
 `--no-browser` to skip the automatic browser open (handy over SSH).
 
 ## What's in the UI
@@ -1451,9 +1479,12 @@ def _is_dashboard_process(cmd: str) -> bool:
 def _collect_dashboard_pids(port: int | None) -> list:
     """PIDs of running dashboard servers (the `-d` pidfile + any foreground/stray).
 
-    When `port` is given, only dashboards whose command line carries
-    `--port <port>` are returned — the pidfile itself records no port, so a
-    pidfile candidate is accepted only if that pid's command line matches."""
+    When `port` is given, dashboards targeting that port are returned: those
+    whose command line carries `--port <port>`, plus the actual lsof port
+    holder(s) — which catches dashboards started without `--port` (the
+    launchd service form binds the config's dashboard port). The pidfile
+    itself records no port, so a pidfile candidate is accepted only if that
+    pid's command line matches the port."""
     pids, seen = [], set()
     me = os.getpid()
     pid = _read_pid(_dash_pidfile())
@@ -1479,6 +1510,16 @@ def _collect_dashboard_pids(port: int | None) -> list:
             continue
         seen.add(pid)
         pids.append(pid)
+    # lsof: the actual port holder(s). Catches dashboards whose command line
+    # carries no --port — e.g. the launchd service form, which binds the
+    # config's dashboard port — that the ps scan above cannot see.
+    if port is not None:
+        for pid in _port_listeners(port):
+            if pid in seen or pid == me:
+                continue
+            if _is_dashboard_process(_pid_cmdline(pid)):
+                seen.add(pid)
+                pids.append(pid)
     return pids
 
 
@@ -1523,6 +1564,19 @@ def cmd_dashboard_stop(args) -> int:
     return 0
 
 
+def _supervisor_replaced(port: int, pid: int) -> int:
+    """A service supervisor (launchd & friends) respawned the dashboard on
+    `port` after we stopped it: record the new pid and report — never spawn a
+    duplicate that would fight the supervisor for the port."""
+    print(f"dashboard stopped; its service supervisor restarted it (pid {pid}) "
+          f"— not spawning a duplicate")
+    try:
+        _dash_pidfile().write_text(str(pid))
+    except Exception:
+        pass
+    return 0
+
+
 def cmd_dashboard_restart(args) -> int:
     """Restart the dashboard: stop the running one (the `-d` background one or
     a foreground one, scoped to `--port` when given), then start it again in
@@ -1530,11 +1584,10 @@ def cmd_dashboard_restart(args) -> int:
 
     The new server binds the CURRENT config's host/port (or `--host`/`--port`
     overrides) — a restart never silently reuses stale launch flags. If no
-    dashboard is running, a restart simply starts one. It never opens a
-    browser: an already-open tab reconnects on refresh."""
-    rc = cmd_dashboard_stop(args)
-    if rc != 0:
-        return rc
+    dashboard is running, a restart simply starts one. If the stopped
+    dashboard is managed by a service supervisor (launchd & friends), the
+    supervisor's respawn is detected and delegated to — no duplicate process.
+    It never opens a browser: an already-open tab reconnects on refresh."""
     from .dashboard import DEFAULT_DASH_PORT
     cfg_path = resolve_config(args.config)
     try:
@@ -1543,12 +1596,37 @@ def cmd_dashboard_restart(args) -> int:
         _dash = None
     host = args.host or (_dash.host if _dash else "127.0.0.1")
     port = args.port or (_dash.port if _dash else DEFAULT_DASH_PORT)
+
+    pids_before = set(_collect_dashboard_pids(args.port))
+    rc = cmd_dashboard_stop(args)
+    if rc != 0:
+        return rc
+
+    # Wait for the port: either an unknown pid appears (a supervisor respawned
+    # it — delegate) or it goes quiet (spawn ourselves). A slow supervisor
+    # gets a 5 s grace after the port frees, before we spawn.
     deadline = time.time() + 10.0
-    while not _port_free(host, port) and time.time() < deadline:
+    while time.time() < deadline:
+        lst = _port_listeners(port)
+        if not lst or any(p not in pids_before for p in lst):
+            break
         time.sleep(0.25)
-    if not _port_free(host, port):
+    lst = _port_listeners(port)
+    newcomer = next((p for p in lst if p not in pids_before), None)
+    if newcomer is not None:
+        return _supervisor_replaced(port, newcomer)
+    if lst:
         _err(f"port {port} is still in use after the stop; cannot restart")
         return 1
+    if pids_before:
+        grace = time.time() + 5.0
+        while time.time() < grace:
+            time.sleep(0.25)
+            newcomer = next((p for p in _port_listeners(port)
+                             if p not in pids_before), None)
+            if newcomer is not None:
+                return _supervisor_replaced(port, newcomer)
+
     args.detached = True
     args.no_browser = True
     args.dash_stop = None  # fall through to the serve path, not back into dispatch

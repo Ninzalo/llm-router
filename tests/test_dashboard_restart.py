@@ -9,9 +9,14 @@ tests/config.dash.yaml, and ports 18950/18951. Checks:
      untouched (same pid, still healthy)
   3. restart of a stopped dashboard: simply starts one
   4. final `dashboard stop` leaves nothing listening
+  5. the dashboard's own restart/update-check endpoints (header buttons)
+  6. launchd-style dashboard (no --port in the command line): found by the
+     port-scoped stop via lsof; a restart delegates to a respawning
+     supervisor instead of spawning a duplicate
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -146,6 +151,74 @@ check("endpoint restart left B untouched",
       listener_pid(OTHER) == pid_b and health(OTHER))
 st, body = get_json(PORT, "/api/update/check")
 check("update-check endpoint responds", st == 200 and ("current" in body or "error" in body))
+
+# --- 6. launchd-style dashboard: the service form carries no --port in its
+#       command line (it binds the config's dashboard port). The port-scoped
+#       stop must still find it (lsof), and a restart must delegate to a
+#       respawning supervisor instead of spawning a duplicate.
+PORT2 = 18952
+CFG2 = os.path.join(STATE, "config.dash2.yaml")
+with open(CFG) as f:
+    _txt = f.read()
+_txt = re.sub(r"(dashboard:\s*\n\s*host:\s*127\.0\.0\.1\s*\n\s*port:\s*)\d+",
+              r"\g<1>" + str(PORT2), _txt, count=1)
+with open(CFG2, "w") as f:
+    f.write(_txt)
+
+log2 = open(os.path.join(STATE, "dash2.log"), "ab")
+p2 = subprocess.Popen([sys.executable, "-m", "llm_router", "dashboard",
+                       "-c", CFG2, "--no-browser"],
+                      env=ENV, stdout=log2, stderr=subprocess.STDOUT,
+                      start_new_session=True)
+check("6a: launchd-form dashboard healthy", wait_health(PORT2))
+check("6a: listener pid found", listener_pid(PORT2) is not None)
+r = run("dashboard", "stop", "-c", CFG2, "--port", str(PORT2))
+check("6a: scoped stop SIGTERMs the --port-less dashboard",
+      r.returncode == 0 and "sent SIGTERM" in r.stdout)
+gone = False
+for _ in range(20):
+    if p2.poll() is not None:
+        gone = True
+        break
+    time.sleep(0.25)
+check("6a: process exited", gone)
+check("6a: port free after stop", listener_pid(PORT2) is None)
+
+SUP = os.path.join(STATE, "sup_18952.sh")
+with open(SUP, "w") as f:
+    f.write("#!/bin/bash\n"
+            "while :; do\n"
+            f'  "{sys.executable}" -m llm_router dashboard -c "{CFG2}" '
+            f'--no-browser >> "{os.path.join(STATE, "dash2.log")}" 2>&1 &\n'
+            "  wait $!\n"
+            "done\n")
+sup = subprocess.Popen(["bash", SUP], env=ENV, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, start_new_session=True)
+check("6b: supervisor's dashboard healthy", wait_health(PORT2))
+pid_s1 = listener_pid(PORT2)
+check("6b: first instance pid found", pid_s1 is not None)
+r = run("dashboard", "restart", "-c", CFG2, "--port", str(PORT2))
+check("6b: restart rc 0", r.returncode == 0)
+check("6b: restart delegated to the supervisor", "supervisor" in r.stdout)
+pid_s2, ok = None, False
+for _ in range(30):
+    time.sleep(0.5)
+    p = listener_pid(PORT2)
+    if p is not None and p != pid_s1 and health(PORT2):
+        pid_s2, ok = p, True
+        break
+check("6b: supervisor's new instance serves", ok)
+try:
+    _n = len(subprocess.check_output(["lsof", "-ti", f":{PORT2}", "-sTCP:LISTEN"],
+                                     text=True, stderr=subprocess.DEVNULL).split())
+except Exception:
+    _n = -1
+check("6b: exactly one listener (no duplicate spawn)", _n == 1)
+check("6b: pidfile updated to the supervisor's instance", pidfile_pid() == pid_s2)
+sup.kill()
+sup.wait(timeout=10)
+run("dashboard", "stop", "-c", CFG2, "--port", str(PORT2))
+check("6b: cleanup left nothing on 18952", listener_pid(PORT2) is None)
 
 # --- cleanup
 run("dashboard", "stop", "-c", CFG, "--port", str(PORT))
