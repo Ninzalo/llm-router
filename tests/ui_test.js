@@ -699,6 +699,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         H.calls.some(c => c.url === "/api/update/check" && c.method === "GET"));
   check("Check for updates -> status shows the newer release",
         /update available: v1\.18\.0/.test(dH.querySelector("#updStatus").textContent));
+  // the result fades out after 60 s — fast-forward that timer
+  const origST = domH.window.setTimeout.bind(domH.window);
+  let clearFn = null;
+  domH.window.setTimeout = (fn, ms, ...a) =>
+    ms === 60000 ? (clearFn = fn, origST(fn, 10, ...a)) : origST(fn, ms, ...a);
+  dH.querySelector('#checkUpdBtn').click();
+  await sleep(150);
+  check("Check for updates -> status auto-clears after 60 s",
+        clearFn !== null && dH.querySelector("#updStatus").textContent === "");
   dH.querySelector('#dashRestartBtn').click();
   await sleep(150);
   check("dashboard Restart -> POST /api/dashboard/restart",

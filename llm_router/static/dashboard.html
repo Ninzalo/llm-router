@@ -255,16 +255,22 @@ function initTheme(){ let t=null; try{t=localStorage.getItem('lr-theme');}catch(
 $('#themeBtn').addEventListener('click', ()=>{ const cur=document.documentElement.getAttribute('data-theme'); applyTheme(cur==='dark'?'light':'dark'); });
 
 /* ------------------ header: update check + dashboard restart ------------------ */
+let updStatusTimer = null;
 $('#checkUpdBtn').addEventListener('click', async () => {
   const b = $('#checkUpdBtn'), s = $('#updStatus');
   b.disabled = true; s.textContent = 'checking…';
+  if (updStatusTimer) { clearTimeout(updStatusTimer); updStatusTimer = null; }
+  const done = (msg) => {
+    s.textContent = msg;
+    updStatusTimer = setTimeout(() => { s.textContent = ''; }, 60000);  // fade the result out after 1 min
+  };
   try {
     const r = await fetch('/api/update/check'); const j = await r.json();
-    if (!j.ok) s.textContent = j.error || 'update check failed';
-    else if (j.available) s.textContent = 'update available: ' + j.latest + ' — run `llm-router update`';
-    else if (j.ahead) s.textContent = 'checkout is ahead of ' + j.latest;
-    else s.textContent = 'up to date (' + (j.current || j.latest) + ')';
-  } catch (e) { s.textContent = 'update check failed: ' + e; }
+    if (!j.ok) done(j.error || 'update check failed');
+    else if (j.available) done('update available: ' + j.latest + ' — run `llm-router update`');
+    else if (j.ahead) done('checkout is ahead of ' + j.latest);
+    else done('up to date (' + (j.current || j.latest) + ')');
+  } catch (e) { done('update check failed: ' + e); }
   b.disabled = false;
 });
 $('#dashRestartBtn').addEventListener('click', async () => {
@@ -281,6 +287,7 @@ $('#dashRestartBtn').addEventListener('click', async () => {
     } catch (e) { /* still coming back up */ }
   }
   b.disabled = false; b.innerHTML = label;
+  if (updStatusTimer) { clearTimeout(updStatusTimer); updStatusTimer = null; }
   $('#updStatus').textContent = 'dashboard did not come back — check the log';
 });
 $('#clearRatesBtn').addEventListener('click', ()=>clearRates());
