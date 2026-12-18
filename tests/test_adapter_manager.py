@@ -44,7 +44,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))          # tests/
 os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
 PY = sys.executable
 
-from llm_router.config import RouterConfig, AdapterSpec, load_config, set_adapter_enabled
+from llm_router.config import RouterConfig, AdapterSpec, load_config, set_adapter_enabled, set_adapter_options
 from llm_router.adapter_manager import (
     AdapterManager, AdapterNotReady, BUILTIN_ADAPTERS,
     _module_exists, _bundled_config_path,
@@ -242,6 +242,68 @@ def test_set_adapter_enabled(tmp):
     check(not os.path.exists(p3 + ".tmp"), "set_adapter_enabled: no .tmp left on rejection")
 
 
+def test_set_adapter_options(tmp):
+    """The generalized writer behind `adapter run --host/--port` and the
+    dashboard bind inputs: set enabled/port/listen, preserve everything else."""
+    # 1. set all three at once, preserve the rest, keep a .bak
+    p = os.path.join(tmp, "opts_all.yaml")
+    write_cfg(p, base_cfg({"codex": {"enabled": False, "port": ADAPTER_PORT,
+                                     "listen": "127.0.0.1"}}))
+    r = set_adapter_options(p, "codex", enabled=True, port=ADAPTER_PORT + 5,
+                            listen="0.0.0.0")
+    check(r.get("ok") is True, "set_adapter_options: ok", str(r))
+    after = yaml.safe_load(open(p))
+    c = after["adapters"]["codex"]
+    check(c["enabled"] is True, "set_adapter_options: enabled set")
+    check(c["port"] == ADAPTER_PORT + 5, "set_adapter_options: port set")
+    check(c["listen"] == "0.0.0.0", "set_adapter_options: listen set")
+    check(after["router"]["default_model"] == "m1", "set_adapter_options: router preserved")
+    check(len(after["models"]) == 1, "set_adapter_options: models preserved")
+    check(os.path.exists(p + ".bak"), "set_adapter_options: .bak created")
+    check(not os.path.exists(p + ".tmp"), "set_adapter_options: no .tmp left")
+    try:
+        load_config(p)
+        valid = True
+    except Exception:
+        valid = False
+    check(valid, "set_adapter_options: written config still loads")
+
+    # 2. partial update: only the port changes, the other keys are preserved
+    p2 = os.path.join(tmp, "opts_partial.yaml")
+    write_cfg(p2, base_cfg({"codex": {"enabled": True, "port": ADAPTER_PORT,
+                                      "listen": "127.0.0.1"}}))
+    r2 = set_adapter_options(p2, "codex", port=ADAPTER_PORT + 7)
+    check(r2.get("ok") is True, "set_adapter_options: partial update ok", str(r2))
+    c2 = yaml.safe_load(open(p2))["adapters"]["codex"]
+    check(c2["port"] == ADAPTER_PORT + 7, "set_adapter_options: partial port changed")
+    check(c2["enabled"] is True, "set_adapter_options: partial enabled preserved")
+    check(c2["listen"] == "127.0.0.1", "set_adapter_options: partial listen preserved")
+
+    # 3. creates the entry when the config has no adapters section
+    p3 = os.path.join(tmp, "opts_create.yaml")
+    write_cfg(p3, base_cfg(None))
+    r3 = set_adapter_options(p3, "codex", enabled=True, port=18799)
+    check(r3.get("ok") is True, "set_adapter_options: creates entry when absent", str(r3))
+    c3 = yaml.safe_load(open(p3))["adapters"]["codex"]
+    check(c3.get("enabled") is True and c3.get("port") == 18799,
+          "set_adapter_options: new entry written")
+
+    # 4. invalid port rejected (original untouched, no .tmp)
+    p4 = os.path.join(tmp, "opts_bad.yaml")
+    write_cfg(p4, base_cfg({"codex": {"enabled": False}}))
+    before = open(p4).read()
+    r4 = set_adapter_options(p4, "codex", port=0)
+    check(r4.get("ok") is False, "set_adapter_options: port=0 rejected", str(r4))
+    check(open(p4).read() == before, "set_adapter_options: original untouched on rejection")
+    check(not os.path.exists(p4 + ".tmp"), "set_adapter_options: no .tmp on rejection")
+
+    # 5. no fields -> error (nothing to write)
+    p5 = os.path.join(tmp, "opts_noop.yaml")
+    write_cfg(p5, base_cfg({"codex": {"enabled": False}}))
+    r5 = set_adapter_options(p5, "codex")
+    check(r5.get("ok") is False, "set_adapter_options: no fields -> error", str(r5))
+
+
 def test_registry_status(tmp):
     cfg = make_cfg(tmp)
     am = AdapterManager(cfg)
@@ -379,6 +441,61 @@ async def test_reconcile(tmp):
         free_port(ADAPTER_PORT + 1)
 
 
+# ------------------------------------------------- bind-address override (real adapter)
+async def test_bind_override(tmp):
+    """`start(name, port=X)` moves an OWNED adapter onto X (and status reports
+    the live address); an adopted-EXTERNAL adapter is never moved or
+    double-spawned by a bind override."""
+    NEW_PORT = ADAPTER_PORT + 2
+    free_port(ADAPTER_PORT)
+    free_port(NEW_PORT)
+    cfg = make_cfg(tmp)
+    am = AdapterManager(cfg)
+    ext = None
+    try:
+        # --- owned adapter: a port override restarts it onto the new port ---
+        await am.start("codex")
+        check(wait_health(ADAPTER_PORT), "bind-override: adapter up on configured port")
+        old_pid = codex_of(am).get("pid")
+        await am.start("codex", port=NEW_PORT)
+        check(wait_health(NEW_PORT), "bind-override: adapter up on override port")
+        check(not wait_health(ADAPTER_PORT, tries=6), "bind-override: old port freed")
+        new_pid = codex_of(am).get("pid")
+        check(old_pid != new_pid, "bind-override: process restarted (new pid)")
+        c = codex_of(am)
+        check(c.get("port") == NEW_PORT,
+              "bind-override: status reports the live (override) port", str(c))
+        check(c.get("managed") is True, "bind-override: still router-managed after move")
+        await am.stop("codex")
+
+        # --- external adapter: a bind override must NOT move it or spawn a copy ---
+        log = open(os.path.join(tmp, "ext_bind.log"), "wb")
+        ext = subprocess.Popen(
+            [PY, "-m", "llm_router.adapters.codex", "--config", _bundled_config_path("codex"),
+             "--host", "127.0.0.1", "--port", str(ADAPTER_PORT),
+             "--upstream", "http://127.0.0.1:1/v1"],
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            start_new_session=True, cwd=tmp)
+        check(wait_health(ADAPTER_PORT), "bind-override: external adapter came up")
+        await am.start("codex")                    # adopt the external adapter
+        check(codex_of(am).get("external") is True, "bind-override: adopted external")
+        await am.start("codex", port=NEW_PORT)     # override on external -> no move, no spawn
+        check(wait_health(ADAPTER_PORT, tries=6),
+              "bind-override: external STILL on its own port")
+        check(not wait_health(NEW_PORT, tries=6),
+              "bind-override: override did NOT spawn a second adapter")
+        c = codex_of(am)
+        check(c.get("external") is True and c.get("managed") is False,
+              "bind-override: external stays external after override", str(c))
+        check(ext.poll() is None, "bind-override: external process still alive")
+    finally:
+        if ext is not None:
+            kill_tree(ext)
+        await am.shutdown()
+        free_port(ADAPTER_PORT)
+        free_port(NEW_PORT)
+
+
 # ------------------------------------------------- router-admin integration
 async def test_router_admin(tmp):
     free_port(ADAPTER_PORT)
@@ -418,6 +535,20 @@ async def test_router_admin(tmp):
         check(r.status_code == 200, "router-admin: POST start -> 200", str(r.status_code))
         check(wait_health(ADAPTER_PORT, tries=40), "router-admin: adapter running after admin start")
 
+        # start with a bind-address override -> the adapter moves to the new port
+        NEW_PORT = ADAPTER_PORT + 2
+        free_port(NEW_PORT)
+        r = httpx.post(base + "/admin/adapters/codex/start",
+                       json={"port": NEW_PORT, "host": "127.0.0.1"}, timeout=30)
+        check(r.status_code == 200, "router-admin: POST start with bind override -> 200",
+              str(r.status_code))
+        check(wait_health(NEW_PORT, tries=40), "router-admin: adapter bound to override port")
+        c = next((a for a in r.json().get("adapters", []) if a["name"] == "codex"), {})
+        check(c.get("port") == NEW_PORT, "router-admin: status reports override port", str(c))
+        check(not wait_health(ADAPTER_PORT, tries=6),
+              "router-admin: old port freed after bind change")
+        free_port(NEW_PORT)
+
         # unknown adapter -> 400 (with the available list)
         r = httpx.post(base + "/admin/adapters/nope/start", timeout=10)
         check(r.status_code == 400, "router-admin: unknown adapter -> 400", str(r.status_code))
@@ -433,9 +564,11 @@ async def main():
     with tempfile.TemporaryDirectory(prefix="adapter_test_") as tmp:
         test_config_parse(tmp)
         test_set_adapter_enabled(tmp)
+        test_set_adapter_options(tmp)
         test_registry_status(tmp)
         await test_lifecycle(tmp)
         await test_reconcile(tmp)
+        await test_bind_override(tmp)
         await test_router_admin(tmp)
     print(f"\n=== {PASSED} passed, {FAILED} failed ===")
     sys.exit(1 if FAILED else 0)

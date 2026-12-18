@@ -41,7 +41,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from . import __version__
-from .config import load_config, safe_filename, set_adapter_enabled
+from .config import load_config, safe_filename, set_adapter_options
 from .__main__ import (
     _is_router_server, _log_file, _pid_alive, _pid_file, _read_pid,
     _running_instances, _state_dir, resolve_config,
@@ -1122,12 +1122,15 @@ def build_dashboard_app() -> FastAPI:
 
     @app.post("/api/adapters/toggle")
     def api_adapters_toggle(req: dict):
-        """Flip an adapter's ``enabled`` flag (persisted to the config) AND
-        start/stop it on the running router instance.
+        """Flip an adapter's ``enabled`` flag and/or set its bind address
+        (persisted to the config) AND start/stop it on the running router.
 
-        Mirrors the model stop-model proxy: write ``adapters.<name>.enabled``
-        with set_adapter_enabled (atomic, validated, ``.bak`` kept), then proxy
-        ``POST /admin/adapters/<name>/start|stop`` to the instance. With no
+        Mirrors the model stop-model proxy: write ``adapters.<name>`` with
+        set_adapter_options (atomic, validated, ``.bak`` kept), then proxy
+        ``POST /admin/adapters/<name>/start|stop`` to the instance. The optional
+        ``host``/``target_port`` are the ADAPTER's bind address (the ``port``
+        field is the router INSTANCE to manage); they are passed to the start
+        route so an owned adapter is restarted onto the new address. With no
         running instance the config is still updated, so the adapter is picked
         up on the next router boot. (A sync ``def`` so the blocking calls run in
         a worker thread.)
@@ -1137,14 +1140,24 @@ def build_dashboard_app() -> FastAPI:
         port = req.get("port")
         name = req.get("name")
         enabled = req.get("enabled")
+        host = req.get("host")
+        target_port = req.get("target_port")
         if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
             return JSONResponse({"error": "port (int) required"}, 400)
         if not isinstance(name, str) or not name:
             return JSONResponse({"error": "name (str) required"}, 400)
         if not isinstance(enabled, bool):
             return JSONResponse({"error": "enabled (bool) required"}, 400)
+        if host is not None and (not isinstance(host, str) or not host.strip()):
+            return JSONResponse({"error": "host must be a non-empty string"}, 400)
+        if target_port is not None and (
+                not isinstance(target_port, int) or isinstance(target_port, bool)
+                or target_port <= 0):
+            return JSONResponse({"error": "target_port must be a positive integer"}, 400)
+        listen = host.strip() if isinstance(host, str) else None
         cfg_path = os.fspath(resolve_config())
-        wres = set_adapter_enabled(cfg_path, name, enabled)
+        wres = set_adapter_options(cfg_path, name, enabled=enabled,
+                                   listen=listen, port=target_port)
         if not wres.get("ok"):
             return JSONResponse({"error": wres.get("error"),
                                  "port": port, "name": name}, 500)
@@ -1155,8 +1168,17 @@ def build_dashboard_app() -> FastAPI:
                                  "note": f"config updated; no running instance on :{port}"})
         action = "start" if enabled else "stop"
         url = f"http://{inst['host']}:{port}/admin/adapters/{quote(name, safe='')}/{action}"
+        # pass the bind address to the start route so an owned adapter is
+        # restarted onto it (only meaningful when starting)
+        payload = None
+        if action == "start" and (listen is not None or target_port is not None):
+            payload = {}
+            if listen is not None:
+                payload["host"] = listen
+            if target_port is not None:
+                payload["port"] = target_port
         try:
-            r = httpx.post(url, timeout=120.0)
+            r = httpx.post(url, json=payload, timeout=120.0)
         except Exception as e:
             return JSONResponse({"error": f"instance on :{port} unreachable: {e}",
                                  "port": port, "name": name}, 502)

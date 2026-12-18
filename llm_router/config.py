@@ -311,22 +311,39 @@ def load_config(path: str) -> RouterConfig:
     return cfg
 
 
-def set_adapter_enabled(path: str, name: str, enabled: bool) -> dict:
-    """Set ``adapters.<name>.enabled`` in the config file at *path*, atomically.
+def set_adapter_options(path: str, name: str, *, enabled=None, port=None,
+                        listen=None) -> dict:
+    """Set ``adapters.<name>.{enabled,port,listen}`` in the config file at
+    *path*, atomically.
 
-    A read-modify-write of that single key: everything else in the document
-    (router, models, dashboard, other adapters) is preserved verbatim. The new
-    content is validated with :func:`load_config` before the live file is
-    replaced, and a ``.bak`` copy of the previous version is kept — the same
-    contract the dashboard's config editor uses. Returns ``{"ok": True,
-    "path": ...}`` or ``{"ok": False, "error": ...}``.
+    A read-modify-write of the given keys only: everything else in the
+    document (router, models, dashboard, other adapters, and any other keys
+    on this adapter) is preserved verbatim. Only the fields passed (non-None)
+    are changed. The new content is validated with :func:`load_config` before
+    the live file is replaced, and a ``.bak`` copy of the previous version is
+    kept — the same contract the dashboard's config editor uses. Returns
+    ``{"ok": True, "path": ...}`` or ``{"ok": False, "error": ...}``.
 
-    Used by ``llm-router adapter run|stop`` and the dashboard's Adapters toggle
-    so the ``enabled`` flag (which gates autostart on router boot) stays
-    consistent no matter which control flips it.
+    Used by ``llm-router adapter run|stop`` (the enabled flag plus the
+    optional --host/--port bind address) and the dashboard's Adapters tab
+    (toggle + bind inputs), so an adapter's settings stay consistent no
+    matter which control changes them.
     """
     if not os.path.exists(path):
         return {"ok": False, "error": f"no config file at {path}"}
+    if enabled is None and port is None and listen is None:
+        return {"ok": False, "error": "nothing to set (pass enabled, port, and/or listen)"}
+    if port is not None:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": f"port must be an integer (got {port!r})"}
+        if port <= 0:
+            return {"ok": False, "error": "port must be a positive integer"}
+    if listen is not None:
+        listen = str(listen).strip()
+        if not listen:
+            return {"ok": False, "error": "listen host must not be empty"}
     try:
         with open(path, encoding="utf-8") as f:
             existing = yaml.safe_load(f.read())
@@ -339,7 +356,12 @@ def set_adapter_enabled(path: str, name: str, enabled: bool) -> dict:
         adapters = {}
     spec = adapters.get(name)
     spec = dict(spec) if isinstance(spec, dict) else {}
-    spec["enabled"] = bool(enabled)
+    if enabled is not None:
+        spec["enabled"] = bool(enabled)
+    if port is not None:
+        spec["port"] = port
+    if listen is not None:
+        spec["listen"] = listen
     adapters[name] = spec
     existing["adapters"] = adapters
     text = yaml.safe_dump(existing, sort_keys=False, allow_unicode=True)
@@ -360,3 +382,13 @@ def set_adapter_enabled(path: str, name: str, enabled: bool) -> dict:
         pass
     os.replace(tmp, path)
     return {"ok": True, "path": path}
+
+
+def set_adapter_enabled(path: str, name: str, enabled: bool) -> dict:
+    """Set ``adapters.<name>.enabled`` atomically.
+
+    Thin wrapper around :func:`set_adapter_options`; kept so the ``enabled``
+    flag (which gates autostart on router boot) has a dedicated, obvious
+    entry point for the CLI and the dashboard toggle.
+    """
+    return set_adapter_options(path, name, enabled=enabled)

@@ -745,13 +745,29 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("adapters: codex row rendered with a toggle", !!adRow);
   check("adapters: toggle unchecked when the adapter is disabled", !!adRow && adRow.checked === false);
   const adText = dAd.querySelector("#adapters").textContent;
-  check("adapters: row shows the adapter port :8790", /:8790/.test(adText));
   check("adapters: row shows a stopped badge", /stopped/.test(adText));
   check("adapters: row shows the not-started-by-router owner state",
         /not started by the router/.test(adText));
-  // flip the toggle on -> persists the enabled flag + starts via the router
-  adRow.checked = true;
-  adRow.dispatchEvent(new wAd.Event("change"));
+  // bind-address inputs render with the adapter's current host/port
+  check("adapters: bind host input rendered with current value",
+        (dAd.querySelector('#adapters [data-adapter-host="codex"]') || {}).value === "0.0.0.0");
+  check("adapters: bind port input rendered with current value",
+        (dAd.querySelector('#adapters [data-adapter-target="codex"]') || {}).value === "8790");
+  check("adapters: bind Save button rendered",
+        !!dAd.querySelector('#adapters [data-adapter-save="codex"]'));
+  // change the bind address + Save -> POST carries host + target_port
+  dAd.querySelector('#adapters [data-adapter-host="codex"]').value = "127.0.0.1";
+  dAd.querySelector('#adapters [data-adapter-target="codex"]').value = "9100";
+  dAd.querySelector('#adapters [data-adapter-save="codex"]').click();
+  await sleep(200);
+  check("adapters: Save -> POST /api/adapters/toggle {port, name, host, target_port}",
+        AD.calls.some(c => c.url === "/api/adapters/toggle" && c.method === "POST"
+          && c.body && c.body.port === 18590 && c.body.name === "codex"
+          && c.body.host === "127.0.0.1" && c.body.target_port === 9100));
+  // flip the toggle on (re-query: the Save re-rendered the row) -> starts via the router
+  const adRow2 = dAd.querySelector('#adapters [data-adapter-toggle="codex"]');
+  adRow2.checked = true;
+  adRow2.dispatchEvent(new wAd.Event("change"));
   await sleep(200);
   check("adapters: toggle -> POST /api/adapters/toggle {port:18590, name:'codex', enabled:true}",
         AD.calls.some(c => c.url === "/api/adapters/toggle" && c.method === "POST"

@@ -411,7 +411,7 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         # the router never kills a process it did not start.
         await adapters.shutdown()
 
-    app = FastAPI(title="llm-router", version="1.19.0", lifespan=lifespan,
+    app = FastAPI(title="llm-router", version="1.20.0", lifespan=lifespan,
                   docs_url=None, openapi_url=None, redoc_url=None)
 
     def _authed(request: Request) -> bool:
@@ -580,9 +580,28 @@ def build_app(cfg: RouterConfig) -> FastAPI:
                  "available": list(adapters.available_specs())},
                 status_code=400,
             )
+        # Optional bind-address override for this launch — the CLI's
+        # `adapter run --host/--port` and the dashboard's bind inputs. An
+        # owned adapter already running elsewhere is restarted onto it.
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        host = body.get("host")
+        port = body.get("port")
+        if port is not None:
+            try:
+                port = int(port)
+            except (TypeError, ValueError):
+                return JSONResponse(
+                    {"error": f"port must be an integer (got {port!r})"},
+                    status_code=400,
+                )
         async with adapters.lock:
             try:
-                await adapters.start(name)
+                await adapters.start(name, host=host, port=port)
             except AdapterNotReady as e:
                 return JSONResponse({"error": str(e), "adapter": name}, status_code=503)
         return adapters.status()

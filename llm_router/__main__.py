@@ -60,7 +60,7 @@ import uvicorn
 
 from . import __version__
 from .app import build_app
-from .config import MIN_CONTEXT_LEN, load_config, safe_filename, set_adapter_enabled
+from .config import MIN_CONTEXT_LEN, load_config, safe_filename, set_adapter_options
 
 
 # ------------------------------------------------------------------ config path
@@ -1060,13 +1060,29 @@ def cmd_adapter(args) -> int:
 
     `run`/`stop` flip the adapter's `enabled` flag in the config (so its state
     survives a router restart) AND start/stop it immediately via the router's
-    admin API. An adapter already running under another supervisor (e.g. the
-    launchd codex adapter) is adopted as external: reported, never killed.
+    admin API. `run` also accepts `--host`/`--port` to set the adapter's bind
+    address: it is persisted to the config and applied immediately (an owned
+    adapter already running is restarted onto the new address). An adapter
+    already running under another supervisor (e.g. the launchd codex adapter)
+    is adopted as external: reported, never killed, and its bind address is
+    not moved by the router.
+
+    Note: on `adapter` commands `--host`/`--port` are the ADAPTER's bind
+    address, not the router's. The router instance is chosen by `--base-url`
+    or `--config` (else the config's router host/port).
     """
     action = args.action
     name = args.name
+    adapter_host = getattr(args, "host", None)
+    adapter_port = getattr(args, "port", None)
+    # --host/--port are the adapter's bind address here, NOT the router's, so
+    # resolve the router connection target without them.
     try:
-        base = _router_base(args)
+        if getattr(args, "base_url", None):
+            base = args.base_url.rstrip("/")
+        else:
+            cfg = _load(resolve_config(args.config))
+            base = f"http://{cfg.host}:{cfg.port}"
     except Exception as e:
         _err(f"config error: {e}")
         return 2
@@ -1089,13 +1105,14 @@ def cmd_adapter(args) -> int:
         if not adapters:
             print("no adapters available")
             return 0
-        print(f"  {'ADAPTER':<10} {'STATE':<9} {'OWNER':<9} {'ENABLED':<8} PORT")
+        print(f"  {'ADAPTER':<10} {'STATE':<9} {'OWNER':<9} {'ENABLED':<8} BIND")
         for a in adapters:
             state = a.get("state") or ("running" if a.get("running") else "stopped")
             owner = "external" if a.get("external") else ("router" if a.get("managed") else "-")
             en = "yes" if a.get("enabled") else "no"
             pid = f"  (pid {a['pid']})" if a.get("pid") else ""
-            print(f"  {a['name']:<10} {state:<9} {owner:<9} {en:<8} {a.get('port')}{pid}")
+            bind = f"{a.get('listen')}:{a.get('port')}"
+            print(f"  {a['name']:<10} {state:<9} {owner:<9} {en:<8} {bind}{pid}")
         return 0
 
     # run / stop need a name; the router route is start/stop, not run/stop
@@ -1104,7 +1121,14 @@ def cmd_adapter(args) -> int:
         return 2
     route_action = "start" if action == "run" else "stop"
     endpoint = f"/admin/adapters/{quote(name, safe='')}/{route_action}"
-    code, data = _admin(base, endpoint, "POST")
+    payload = None
+    if action == "run" and (adapter_host is not None or adapter_port is not None):
+        payload = {}
+        if adapter_host is not None:
+            payload["host"] = adapter_host
+        if adapter_port is not None:
+            payload["port"] = adapter_port
+    code, data = _admin(base, endpoint, "POST", payload)
     if code is None:
         _err(f"cannot reach router at {base}: {data}")
         _err("adapter management needs the router running: llm-router run")
@@ -1117,23 +1141,27 @@ def cmd_adapter(args) -> int:
     if code != 200:
         _err(f"adapter {action} '{name}' failed ({code}): {data}")
         return 1
-    # persist the enabled flag so the state survives a router restart
+    # persist the enabled flag (+ any bind-address override) so the state
+    # survives a router restart
     try:
-        cfg_path = resolve_config(args.config)
-        wres = set_adapter_enabled(os.fspath(cfg_path), name, enabled=(action == "run"))
+        cfg_path = os.fspath(resolve_config(args.config))
+        wres = set_adapter_options(cfg_path, name, enabled=(action == "run"),
+                                   listen=adapter_host, port=adapter_port)
         if not wres.get("ok"):
             _err(f"note: adapter {action}d, but the config was NOT updated "
                  f"({wres.get('error')}); it will not autostart on router restart")
     except Exception as e:
-        _err(f"note: could not persist the adapter's enabled flag: {e}")
+        _err(f"note: could not persist the adapter's settings: {e}")
     a = next((x for x in (data or {}).get("adapters", []) if x.get("name") == name), None)
     if action == "run":
         if a and a.get("external"):
             _err(f"adapter '{name}' was already running under another supervisor "
-                 f"(external); the router reports it but does not own it. "
-                 f"enabled=yes, so it will be picked up on router boot too.")
+                 f"(external); the router reports it but does not own it, so it did "
+                 f"not move it to a new bind address. enabled=yes, so it will be "
+                 f"picked up on router boot too.")
         else:
-            _err(f"adapter '{name}' started"
+            bind = f" on {a.get('listen')}:{a.get('port')}" if a else ""
+            _err(f"adapter '{name}' started{bind}"
                  + (f" (pid {a['pid']})" if a and a.get("pid") else "")
                  + " — enabled=yes, it will autostart with the router")
     else:
@@ -1542,6 +1570,7 @@ but never kills it.
 ## Usage
 
     llm-router adapter run <name>      # start + enable (e.g. `adapter run codex`)
+    llm-router adapter run <name> --host 0.0.0.0 --port 8790   # set the bind address
     llm-router adapter stop <name>     # stop + disable
     llm-router adapter status          # list adapters + live state
     llm-router adapter list            # same as status
@@ -1552,15 +1581,20 @@ but never kills it.
 |---|---|
 | `action` | `run`, `stop`, `status`, or `list` |
 | `name`   | adapter name for `run`/`stop` (currently: `codex`) |
+| `--host H` / `--port N` | the ADAPTER's bind address for `run` — persisted to the config and applied immediately (e.g. `--host 127.0.0.1 --port 9000`) |
 | `-c, --config P` | config file (default: auto-resolved) |
-| `--base-url U`   | full router base URL (single instance) |
-| `--host H` / `--port N` | router host/port (default: from config) |
+| `--base-url U`   | full router base URL — the router instance to manage (else from config) |
 
 ## Notes
 
+- On `adapter` commands `--host`/`--port` are the ADAPTER's bind address, not the
+  router's. The router instance is chosen by `--base-url`/`--config` (else the
+  config's router host/port).
+- Setting a bind address restarts an owned adapter onto it; an external adapter
+  (another supervisor, e.g. launchd) is reported but not moved.
 - Needs the router running (`llm-router run`). If it answers 404, the router is
   an older version — restart it (`llm-router stop && llm-router run`).
-- The dashboard's **Adapters** tab is the same controls as toggles.
+- The dashboard's **Adapters** tab is the same controls (toggle + bind inputs).
 - Configure an adapter's port/listen/config under the config's `adapters:`
   section (all optional; `codex` defaults to `0.0.0.0:8790`).
 """
@@ -2170,9 +2204,13 @@ def main(argv=None) -> int:
     p.add_argument("name", nargs="?", default=None,
                    help="adapter name for run/stop (currently: codex)")
     p.add_argument("--config", "-c", default=None)
-    p.add_argument("--host", default=None)
-    p.add_argument("--port", type=int, default=None)
-    p.add_argument("--base-url", default=None)
+    p.add_argument("--host", default=None,
+                   help="adapter bind address for `run` (e.g. 0.0.0.0 or 127.0.0.1); "
+                        "persisted to the config and applied immediately")
+    p.add_argument("--port", type=int, default=None,
+                   help="adapter port for `run` (e.g. 8790); persisted and applied immediately")
+    p.add_argument("--base-url", default=None,
+                   help="router instance URL (else the config's router host/port)")
     p.set_defaults(func=cmd_adapter)
 
     args = parser.parse_args(argv)

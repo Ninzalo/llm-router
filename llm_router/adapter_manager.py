@@ -139,15 +139,42 @@ class AdapterManager:
         return _bundled_config_path(spec.name)
 
     # ---------------------------------------------------------- lifecycle
-    async def start(self, name: str, wait: bool = True) -> str:
+    async def start(self, name: str, *, host: str | None = None,
+                    port: int | None = None, wait: bool = True) -> str:
         """Start (or adopt) an adapter. Returns when healthy if ``wait``.
 
-        If the adapter's port is already serving (e.g. a launchd-managed copy),
-        it is adopted as external and left running — never double-spawned.
-        Callers that need mutual exclusion hold ``self.lock``.
+        ``host``/``port`` optionally override the configured bind address for
+        this launch (``llm-router adapter run --host/--port`` and the
+        dashboard's bind inputs); an owned adapter already running on a
+        different address is restarted onto the new one. If the adapter's port
+        is already serving (e.g. a launchd-managed copy), it is adopted as
+        external and left running — never double-spawned. Callers that need
+        mutual exclusion hold ``self.lock``.
         """
-        spec = self._spec(name)
+        base = self._spec(name)
+        spec = base
+        if host is not None or port is not None:
+            spec = AdapterSpec(
+                name=base.name, enabled=base.enabled,
+                port=int(port) if port is not None else base.port,
+                listen=host if host is not None else base.listen,
+                config=base.config,
+            )
+        if name in self.external:
+            # Adopted as external: the router never spawns or moves it. If it
+            # actually died (its supervisor went away), drop the stale adoption
+            # so this call can take over.
+            if await self._probe(base):
+                return name
+            logger.info("adapter '%s' was external but is no longer answering; taking over", name)
+            self.external.discard(name)
         alive = name in self.proc and self.proc[name].returncode is None
+        if (alive and name in self.owned
+                and self._launch_sig.get(name) != (spec.port, spec.listen, spec.config)):
+            logger.info("adapter '%s' bind address changed -> restarting onto %s:%d",
+                        name, spec.listen, spec.port)
+            await self.stop(name)
+            alive = False
         if not alive:
             if await self._probe(spec):
                 self.external.add(name)
@@ -159,17 +186,16 @@ class AdapterManager:
                 return name
             self.state[name] = "starting"
             try:
-                await self._spawn(name)
+                await self._spawn(name, spec)
                 if wait:
-                    await self._wait_ready(name)
+                    await self._wait_ready(name, spec)
             finally:
                 self.state.pop(name, None)
         elif wait:
-            await self._wait_ready(name)
+            await self._wait_ready(name, spec)
         return name
 
-    async def _spawn(self, name: str) -> None:
-        spec = self._spec(name)
+    async def _spawn(self, name: str, spec: AdapterSpec) -> None:
         cfg_path = self._config_path(spec)
         argv = [
             sys.executable, "-m", "llm_router.adapters." + name,
@@ -196,8 +222,7 @@ class AdapterManager:
         self._launch_sig[name] = (spec.port, spec.listen, spec.config)
         logger.info("adapter '%s' spawned (pid %s), log %s", name, proc.pid, log_path)
 
-    async def _wait_ready(self, name: str) -> None:
-        spec = self._spec(name)
+    async def _wait_ready(self, name: str, spec: AdapterSpec) -> None:
         log_path = os.path.join(self.cfg.log_dir, f"adapter-{name}.log")
         deadline = time.monotonic() + _ADAPTER_STARTUP_TIMEOUT
         while time.monotonic() < deadline:
@@ -295,11 +320,21 @@ class AdapterManager:
                 (proc is not None and proc.returncode is None)
                 or (name in self.external)
             )
+            # Report where the adapter is ACTUALLY running. A router-spawned
+            # adapter may have been started with a bind-address override
+            # (`adapter run --host/--port` or the dashboard's bind inputs), so
+            # prefer its launch signature over the (possibly not-yet-reloaded)
+            # config spec. External adapters keep the config/default address.
+            port, listen = spec.port, spec.listen
+            if name in self.owned and proc is not None and proc.returncode is None:
+                sig = self._launch_sig.get(name)
+                if sig:
+                    port, listen = sig[0], sig[1]
             out.append({
                 "name": name,
                 "enabled": spec.enabled,
-                "port": spec.port,
-                "listen": spec.listen,
+                "port": port,
+                "listen": listen,
                 "running": running,
                 "managed": name in self.owned,
                 "external": name in self.external,

@@ -692,7 +692,6 @@ function renderAdapter(a, port){
   const html = `<div class="row">
     <strong>${esc(a.name)}</strong>
     ${runBadge}
-    <span class="hint">:${a.port} · ${esc(a.listen)}</span>
     ${a.pid?`<span class="hint">pid ${a.pid}</span>`:''}
     <span class="spacer"></span>
     <span class="hint">${esc(owner)}</span>
@@ -700,10 +699,21 @@ function renderAdapter(a, port){
       <input type="checkbox" data-adapter-toggle="${esc(a.name)}" data-adapter-port="${port}" ${a.enabled?'checked':''}>
       <span class="hint">${a.enabled?'enabled':'disabled'}</span>
     </label>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <span class="hint">Bind address</span>
+    <input type="text" data-adapter-host="${esc(a.name)}" value="${esc(a.listen)}" style="width:140px" spellcheck="false" placeholder="host">
+    <span class="hint">:</span>
+    <input type="number" data-adapter-target="${esc(a.name)}" value="${a.port}" style="width:96px" min="1" placeholder="port">
+    <button class="btn ghost sm" data-adapter-save="${esc(a.name)}">Save</button>
+    <span class="spacer"></span>
+    <span class="hint">Save persists it and restarts the adapter onto it</span>
   </div>`;
   div.innerHTML=html;
   const cb=div.querySelector('[data-adapter-toggle]');
   if(cb) cb.addEventListener('change',()=>toggleAdapter(a.name, port, cb.checked, cb));
+  const saveBtn=div.querySelector('[data-adapter-save]');
+  if(saveBtn) saveBtn.addEventListener('click',()=>saveAdapter(a.name, port, div));
   return div;
 }
 async function toggleAdapter(name, port, enabled, cb){
@@ -719,6 +729,28 @@ async function toggleAdapter(name, port, enabled, cb){
     } else showStatus($('#adStatus'), false, res.error||'toggle failed');
   }catch(e){ showStatus($('#adStatus'), false, String(e)); }
   if(cb) cb.disabled=false;
+  loadAdapters();
+}
+async function saveAdapter(name, port, div){
+  const hostEl=div.querySelector(`[data-adapter-host="${name}"]`);
+  const portEl=div.querySelector(`[data-adapter-target="${name}"]`);
+  const cb=div.querySelector('[data-adapter-toggle]');
+  const host=hostEl?hostEl.value.trim():'';
+  const target=portEl?Number(portEl.value):0;
+  const enabled=cb?cb.checked:false;
+  if(!host){ showStatus($('#adStatus'), false, 'Bind host required.'); return; }
+  if(!target||target<=0){ showStatus($('#adStatus'), false, 'Bind port must be a positive number.'); return; }
+  const btn=div.querySelector('[data-adapter-save]');
+  if(btn) btn.disabled=true;
+  showStatus($('#adStatus'), true, `Saving bind address for "${name}"…`);
+  try{
+    const res=await jsend('/api/adapters/toggle',{port, name, enabled, host, target_port:target});
+    if(res.ok){
+      const msg = res.note ? res.note : `Adapter "${name}" bound to ${host}:${target}.`;
+      showStatus($('#adStatus'), true, msg);
+    } else showStatus($('#adStatus'), false, res.error||'save failed');
+  }catch(e){ showStatus($('#adStatus'), false, String(e)); }
+  if(btn) btn.disabled=false;
   loadAdapters();
 }
 $('#refreshAdaptersBtn').addEventListener('click', refreshAdapters);
