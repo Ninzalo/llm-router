@@ -1,0 +1,331 @@
+"""Process lifecycle management for adapter servers (e.g. the Codex adapter).
+
+Adapters are small stdlib-only HTTP servers the router runs as subprocesses,
+translating a client API into the router's OpenAI-compatible /v1. They are
+managed with the same ownership semantics as models:
+
+* the router owns the processes it spawns (``owned``) and may stop them;
+* an adapter already listening on its port when the router starts (e.g. a
+  launchd-managed codex adapter) is *adopted* as external — reported, but
+  never killed (the router never stops a process it did not start);
+* ``enabled`` in config gates autostart on router boot; the dashboard toggle
+  and ``llm-router adapter run|stop`` flip it and act immediately.
+
+Unlike models there is no "active" pointer, no idle auto-stop, and no
+exactly-one-in-RAM constraint: adapters are cheap forwarders that coexist.
+
+ADAPTERS ARE "AVAILABLE" VIA A BUILT-IN REGISTRY. ``BUILTIN_ADAPTERS`` names
+the adapters bundled with the router (module ``llm_router.adapters.<name>`` +
+default settings). The dashboard and CLI list every built-in as *available*;
+the config's optional ``adapters:`` section overrides each one's settings and
+sets ``enabled``. A config entry for a non-builtin name is also honoured, so
+advanced users can wire in a custom adapter module.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shlex
+import signal
+import sys
+import time
+
+import httpx
+
+from .config import AdapterSpec, RouterConfig
+
+logger = logging.getLogger("llm_router.adapter_manager")
+
+
+class AdapterNotReady(Exception):
+    """Raised when an adapter fails to become healthy within its startup window."""
+
+
+# Seconds to wait for an adapter's /health to answer after spawn.
+_ADAPTER_STARTUP_TIMEOUT = 30.0
+
+# This module lives in the llm_router package dir; adapters live in its
+# `adapters/` subpackage (module <name>.py + default config <name>_config.json).
+_ADAPTERS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adapters")
+
+# Adapters bundled with the router. Each key is the module name spawned as
+# `python -m llm_router.adapters.<name>`; the value carries the default port /
+# listen address used when the config's `adapters:` section does not override
+# them. These are the "available adapters" the dashboard and CLI list.
+BUILTIN_ADAPTERS: dict[str, dict] = {
+    "codex": {"port": 8790, "listen": "0.0.0.0"},
+}
+
+
+def _module_path(name: str) -> str:
+    return os.path.join(_ADAPTERS_DIR, f"{name}.py")
+
+
+def _module_exists(name: str) -> bool:
+    return os.path.exists(_module_path(name))
+
+
+def _bundled_config_path(name: str) -> str:
+    """Default adapter config shipped inside the package (``adapters/<name>_config.json``)."""
+    return os.path.join(_ADAPTERS_DIR, f"{name}_config.json")
+
+
+def _default_spec(name: str) -> AdapterSpec:
+    """Default spec for a built-in adapter (enabled off; builtin port/listen)."""
+    b = BUILTIN_ADAPTERS.get(name, {})
+    return AdapterSpec(
+        name=name,
+        enabled=False,
+        port=int(b.get("port", 8790)),
+        listen=str(b.get("listen", "0.0.0.0")),
+        config=None,
+    )
+
+
+class AdapterManager:
+    def __init__(self, cfg: RouterConfig):
+        self.cfg = cfg
+        self.proc: dict[str, asyncio.subprocess.Process] = {}
+        self.owned: set[str] = set()      # started (and killable) by the router
+        self.external: set[str] = set()   # pre-existing / adopted, not killable
+        self.state: dict[str, str] = {}   # transient "starting" / "stopping"
+        self.log_fds: dict[str, object] = {}
+        self._launch_sig: dict[str, tuple] = {}  # (port, listen, config) spawned with
+        self.lock = asyncio.Lock()
+        self.http = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
+
+    # ---------------------------------------------------------- registry
+    def available_specs(self) -> dict[str, AdapterSpec]:
+        """Every adapter the router can run: built-ins + config overrides.
+
+        Built-in adapters whose module is present are always listed (default
+        spec when the config has no entry). A config ``adapters:`` entry
+        overrides the built-in's defaults, and a config entry for a non-builtin
+        name is honoured too (so a custom ``llm_router.adapters.<name>`` module
+        can be wired in). This is the list the dashboard and CLI show.
+        """
+        specs: dict[str, AdapterSpec] = {}
+        for name in BUILTIN_ADAPTERS:
+            if _module_exists(name):
+                specs[name] = _default_spec(name)
+        for name, spec in self.cfg.adapters.items():
+            specs[name] = spec   # config overrides the built-in default
+        return specs
+
+    def _spec(self, name: str) -> AdapterSpec:
+        return self.available_specs()[name]
+
+    # ------------------------------------------------------------- health
+    @staticmethod
+    def _probe_host(spec: AdapterSpec) -> str:
+        # 0.0.0.0 / :: are bind addresses, not connect targets.
+        if spec.listen in ("0.0.0.0", "::", ""):
+            return "127.0.0.1"
+        return spec.listen
+
+    async def _probe(self, spec: AdapterSpec) -> bool:
+        url = f"http://{self._probe_host(spec)}:{spec.port}/health"
+        try:
+            r = await self.http.get(url, timeout=5.0)
+            return r.status_code < 500
+        except Exception:
+            return False
+
+    def _config_path(self, spec: AdapterSpec) -> str:
+        if spec.config:
+            p = spec.config
+            return p if os.path.isabs(p) else os.path.join(self.cfg.base_dir or ".", p)
+        return _bundled_config_path(spec.name)
+
+    # ---------------------------------------------------------- lifecycle
+    async def start(self, name: str, wait: bool = True) -> str:
+        """Start (or adopt) an adapter. Returns when healthy if ``wait``.
+
+        If the adapter's port is already serving (e.g. a launchd-managed copy),
+        it is adopted as external and left running — never double-spawned.
+        Callers that need mutual exclusion hold ``self.lock``.
+        """
+        spec = self._spec(name)
+        alive = name in self.proc and self.proc[name].returncode is None
+        if not alive:
+            if await self._probe(spec):
+                self.external.add(name)
+                self.owned.discard(name)
+                logger.info(
+                    "adapter '%s' already listening at :%d -> adopted as external "
+                    "(router reports it but will not kill it)", name, spec.port,
+                )
+                return name
+            self.state[name] = "starting"
+            try:
+                await self._spawn(name)
+                if wait:
+                    await self._wait_ready(name)
+            finally:
+                self.state.pop(name, None)
+        elif wait:
+            await self._wait_ready(name)
+        return name
+
+    async def _spawn(self, name: str) -> None:
+        spec = self._spec(name)
+        cfg_path = self._config_path(spec)
+        argv = [
+            sys.executable, "-m", "llm_router.adapters." + name,
+            "--config", cfg_path,
+            "--host", spec.listen,
+            "--port", str(spec.port),
+            "--upstream", self.cfg.public_base_url,
+        ]
+        log_path = os.path.join(self.cfg.log_dir, f"adapter-{name}.log")
+        logf = open(log_path, "ab")
+        logger.info("starting adapter '%s': %s", name, shlex.join(argv))
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=logf,
+            stderr=asyncio.subprocess.STDOUT,
+            stdin=asyncio.subprocess.DEVNULL,
+            start_new_session=True,  # own process group so we can kill the whole tree
+            cwd=(self.cfg.base_dir or None),
+        )
+        self.proc[name] = proc
+        self.owned.add(name)
+        self.external.discard(name)
+        self.log_fds[name] = logf
+        self._launch_sig[name] = (spec.port, spec.listen, spec.config)
+        logger.info("adapter '%s' spawned (pid %s), log %s", name, proc.pid, log_path)
+
+    async def _wait_ready(self, name: str) -> None:
+        spec = self._spec(name)
+        log_path = os.path.join(self.cfg.log_dir, f"adapter-{name}.log")
+        deadline = time.monotonic() + _ADAPTER_STARTUP_TIMEOUT
+        while time.monotonic() < deadline:
+            if name in self.proc and self.proc[name].returncode is not None:
+                raise AdapterNotReady(
+                    f"adapter '{name}' exited early (code {self.proc[name].returncode}); "
+                    f"see {log_path}"
+                )
+            if await self._probe(spec):
+                logger.debug("adapter '%s' ready at :%d", name, spec.port)
+                return
+            await asyncio.sleep(0.5)
+        raise AdapterNotReady(
+            f"adapter '{name}' not ready within {_ADAPTER_STARTUP_TIMEOUT:.0f}s"
+        )
+
+    async def stop(self, name: str) -> bool:
+        """Stop an adapter. Only kills processes the router started itself."""
+        if name in self.proc:
+            proc = self.proc[name]
+            if proc.returncode is None:
+                pid = proc.pid
+                self.state[name] = "stopping"
+                try:
+                    logger.info("stopping adapter '%s' (pid %s)", name, pid)
+                    try:
+                        os.killpg(os.getpgid(pid), signal.SIGTERM)
+                    except Exception:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=self.cfg.shutdown_grace)
+                    except asyncio.TimeoutError:
+                        logger.warning("adapter '%s' did not exit; sending SIGKILL", name)
+                        try:
+                            os.killpg(os.getpgid(pid), signal.SIGKILL)
+                        except Exception:
+                            pass
+                        await proc.wait()
+                finally:
+                    self.state.pop(name, None)
+            self.proc.pop(name, None)
+            self.owned.discard(name)
+            self._launch_sig.pop(name, None)
+            fd = self.log_fds.pop(name, None)
+            if fd is not None:
+                try:
+                    fd.close()
+                except Exception:
+                    pass
+            return True
+        if name in self.external:
+            logger.warning(
+                "adapter '%s' is external (not started by the router); leaving it running",
+                name,
+            )
+        return False
+
+    # ---------------------------------------------------------- reconcile
+    async def reconcile(self) -> None:
+        """Align running adapters with config: start enabled+stopped, stop
+        disabled+owned-running, restart an owned adapter whose launch config
+        (port/listen/config) changed. Called by the config watcher after a
+        live-reload, and on boot to autostart enabled adapters."""
+        async with self.lock:
+            for name, spec in list(self.available_specs().items()):
+                proc = self.proc.get(name)
+                running = proc is not None and proc.returncode is None
+                sig = (spec.port, spec.listen, spec.config)
+                try:
+                    if spec.enabled and not running and name not in self.external:
+                        await self.start(name)
+                    elif not spec.enabled and running and name in self.owned:
+                        await self.stop(name)
+                    elif (running and name in self.owned
+                          and self._launch_sig.get(name) != sig):
+                        logger.info(
+                            "reconcile: launch config changed for adapter '%s' -> restarting",
+                            name,
+                        )
+                        await self.stop(name)
+                        await self.start(name)
+                except Exception as e:
+                    logger.error("reconcile: adapter '%s' error: %s", name, e)
+
+    # ---------------------------------------------------------- reporting
+    def status(self) -> dict:
+        out = []
+        builtin = set(BUILTIN_ADAPTERS)
+        for name, spec in self.available_specs().items():
+            proc = self.proc.get(name)
+            running = (
+                (proc is not None and proc.returncode is None)
+                or (name in self.external)
+            )
+            out.append({
+                "name": name,
+                "enabled": spec.enabled,
+                "port": spec.port,
+                "listen": spec.listen,
+                "running": running,
+                "managed": name in self.owned,
+                "external": name in self.external,
+                "builtin": name in builtin,
+                "state": self.state.get(name),
+                "pid": proc.pid if proc is not None else None,
+                "log_path": os.path.join(self.cfg.log_dir, f"adapter-{name}.log"),
+            })
+        return {"adapters": out}
+
+    async def shutdown(self) -> None:
+        owned = list(self.owned)
+        if owned:
+            logger.info(
+                "shutting down: stopping %d owned adapter(s): %s",
+                len(owned), ", ".join(owned),
+            )
+        async with self.lock:
+            for name in owned:
+                try:
+                    await self.stop(name)
+                except Exception as e:
+                    logger.warning(
+                        "error while stopping adapter '%s' on shutdown: %s", name, e
+                    )
+        try:
+            await self.http.aclose()
+        except Exception:
+            pass

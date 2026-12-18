@@ -63,6 +63,9 @@ jobs:
       - name: Model starting/stopping state tags
         run: python tests/test_status_states.py
 
+      - name: Adapter manager (codex adapter lifecycle + admin routes)
+        run: python tests/test_adapter_manager.py
+
       - name: Dashboard rate parser (pp/tg)
         run: python tests/test_rate_parse.py
 

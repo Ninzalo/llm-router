@@ -33,12 +33,17 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .config import MIN_CONTEXT_LEN, RouterConfig
 from .manager import ModelManager, ModelNotReady
+from .adapter_manager import AdapterManager, AdapterNotReady
 
 logger = logging.getLogger("llm_router.app")
 
 
 def _mgr(request: Request) -> ModelManager:
     return request.app.state.mgr
+
+
+def _adapters(request: Request) -> AdapterManager:
+    return request.app.state.adapters
 
 
 def _logical_upstream_path(incoming: str) -> str:
@@ -132,7 +137,9 @@ def _watch_poll_s() -> float:
     return _CONFIG_WATCH_POLL_DEFAULT_S
 
 
-async def _config_watcher(mgr: ModelManager, cfg: RouterConfig, poll_s: float | None = None) -> None:
+async def _config_watcher(mgr: ModelManager, cfg: RouterConfig,
+                          adapters: AdapterManager | None = None,
+                          poll_s: float | None = None) -> None:
     """Poll the config file and live-reload it when it changes on disk.
 
     This is what makes ``add / remove / edit`` models in the config (e.g. through
@@ -159,7 +166,14 @@ async def _config_watcher(mgr: ModelManager, cfg: RouterConfig, poll_s: float | 
         last = h
         logger.info("config file changed on disk -> live-reloading model list")
         try:
-            await mgr.reload_from_file()
+            ok = await mgr.reload_from_file()
+            # Adapters live in the same config file; reconcile them on the same
+            # tick so an `adapters.<name>.enabled` edit (or a port/config change)
+            # takes effect without a router restart. Only reconcile when the model
+            # reload KEPT the new config (ok) — a rejected edit must not act on
+            # half-applied state.
+            if ok and adapters is not None:
+                await adapters.reconcile()
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -241,6 +255,10 @@ def build_app(cfg: RouterConfig) -> FastAPI:
     async def lifespan(app: FastAPI):
         mgr = ModelManager(cfg)
         app.state.mgr = mgr
+        # Adapter processes (e.g. the Codex adapter) share the config file and
+        # the same owned/external ownership semantics; managed alongside models.
+        adapters = AdapterManager(cfg)
+        app.state.adapters = adapters
         # Auto-stop models that go idle (per-model idle_stop_seconds) in the
         # background; it only acts on models with the setting enabled.
         mgr.start_idle_watchdog()
@@ -248,7 +266,8 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         # disk (e.g. a model added/removed/edited through the dashboard's Config
         # tab), so /v1/models and routing always reflect the current config with
         # no router restart. Invalid edits are rejected (previous config kept).
-        app.state.watcher_task = asyncio.create_task(_config_watcher(mgr, cfg))
+        # Adapters in the same file are reconciled on the same tick.
+        app.state.watcher_task = asyncio.create_task(_config_watcher(mgr, cfg, adapters))
         logger.info(
             "router starting; default model '%s' (public base %s)",
             cfg.default_model, cfg.public_base_url,
@@ -327,6 +346,20 @@ def build_app(cfg: RouterConfig) -> FastAPI:
                     )
 
         app.state.embedding_task = asyncio.create_task(_autostart_embeddings())
+
+        # Adapters: autostart every `enabled` adapter in the background on boot.
+        # reconcile() also adopts a pre-existing adapter already listening on its
+        # port (e.g. a launchd-managed codex adapter) as external — reported but
+        # never killed.
+        async def _autostart_adapters() -> None:
+            try:
+                await adapters.reconcile()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error("adapter autostart failed: %s", e)
+
+        app.state.adapter_task = asyncio.create_task(_autostart_adapters())
         yield
         # Stop the config watcher first so it cannot trigger a reload mid-shutdown.
         wtask = getattr(app.state, "watcher_task", None)
@@ -359,12 +392,26 @@ def build_app(cfg: RouterConfig) -> FastAPI:
                 await etask
             except (asyncio.CancelledError, Exception):
                 pass
+        atask = getattr(app.state, "adapter_task", None)
+        if atask is not None and not atask.done():
+            # An adapter may be mid-spawn (its process already exists). Cancel
+            # the autostart task; adapters.shutdown() below stops every owned
+            # adapter anyway, including one still in startup state.
+            atask.cancel()
+            try:
+                await atask
+            except (asyncio.CancelledError, Exception):
+                pass
         # ALWAYS stop every model the router started, even if the load above was
         # cancelled mid-way: a model in startup state is still a real, running
         # process and must not survive the router's shutdown.
         await mgr.shutdown()
+        # Stop every adapter the router started (owned). External/adopted
+        # adapters (e.g. a launchd-managed codex adapter) are left running —
+        # the router never kills a process it did not start.
+        await adapters.shutdown()
 
-    app = FastAPI(title="llm-router", version="1.18.2", lifespan=lifespan,
+    app = FastAPI(title="llm-router", version="1.19.0", lifespan=lifespan,
                   docs_url=None, openapi_url=None, redoc_url=None)
 
     def _authed(request: Request) -> bool:
@@ -519,6 +566,39 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         if mgr.active == name:
             mgr.active = None
         return mgr.status()
+
+    @app.get("/admin/adapters")
+    async def admin_adapters(request: Request):
+        return _adapters(request).status()
+
+    @app.post("/admin/adapters/{name}/start")
+    async def admin_adapter_start(name: str, request: Request):
+        adapters = _adapters(request)
+        if name not in adapters.available_specs():
+            return JSONResponse(
+                {"error": f"unknown adapter '{name}'",
+                 "available": list(adapters.available_specs())},
+                status_code=400,
+            )
+        async with adapters.lock:
+            try:
+                await adapters.start(name)
+            except AdapterNotReady as e:
+                return JSONResponse({"error": str(e), "adapter": name}, status_code=503)
+        return adapters.status()
+
+    @app.post("/admin/adapters/{name}/stop")
+    async def admin_adapter_stop(name: str, request: Request):
+        adapters = _adapters(request)
+        if name not in adapters.available_specs():
+            return JSONResponse(
+                {"error": f"unknown adapter '{name}'",
+                 "available": list(adapters.available_specs())},
+                status_code=400,
+            )
+        async with adapters.lock:
+            await adapters.stop(name)
+        return adapters.status()
 
     # ------------------------------------------------------- transparent proxy
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])

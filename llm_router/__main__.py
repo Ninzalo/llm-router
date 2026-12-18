@@ -54,12 +54,13 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import quote
 
 import uvicorn
 
 from . import __version__
 from .app import build_app
-from .config import MIN_CONTEXT_LEN, load_config, safe_filename
+from .config import MIN_CONTEXT_LEN, load_config, safe_filename, set_adapter_enabled
 
 
 # ------------------------------------------------------------------ config path
@@ -1052,6 +1053,98 @@ def cmd_stop_model(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------- adapter
+def cmd_adapter(args) -> int:
+    """`llm-router adapter run|stop|status|list [name]` — manage adapter
+    processes (e.g. the Codex app adapter) through the running router.
+
+    `run`/`stop` flip the adapter's `enabled` flag in the config (so its state
+    survives a router restart) AND start/stop it immediately via the router's
+    admin API. An adapter already running under another supervisor (e.g. the
+    launchd codex adapter) is adopted as external: reported, never killed.
+    """
+    action = args.action
+    name = args.name
+    try:
+        base = _router_base(args)
+    except Exception as e:
+        _err(f"config error: {e}")
+        return 2
+
+    if action in ("status", "list"):
+        code, data = _admin(base, "/admin/adapters")
+        if code is None:
+            _err(f"cannot reach router at {base}: {data}")
+            _err("adapter management needs the router running: llm-router run")
+            return 3
+        if code == 404:
+            _err(f"the router at {base} does not support adapter management (HTTP {code}).")
+            _err("it is an older version — restart it to pick up this one: "
+                 "llm-router stop && llm-router run")
+            return 1
+        if code != 200:
+            _err(f"listing adapters failed ({code}): {data}")
+            return 1
+        adapters = (data or {}).get("adapters", [])
+        if not adapters:
+            print("no adapters available")
+            return 0
+        print(f"  {'ADAPTER':<10} {'STATE':<9} {'OWNER':<9} {'ENABLED':<8} PORT")
+        for a in adapters:
+            state = a.get("state") or ("running" if a.get("running") else "stopped")
+            owner = "external" if a.get("external") else ("router" if a.get("managed") else "-")
+            en = "yes" if a.get("enabled") else "no"
+            pid = f"  (pid {a['pid']})" if a.get("pid") else ""
+            print(f"  {a['name']:<10} {state:<9} {owner:<9} {en:<8} {a.get('port')}{pid}")
+        return 0
+
+    # run / stop need a name; the router route is start/stop, not run/stop
+    if not name:
+        _err(f"`adapter {action}` needs an adapter name, e.g. `llm-router adapter {action} codex`")
+        return 2
+    route_action = "start" if action == "run" else "stop"
+    endpoint = f"/admin/adapters/{quote(name, safe='')}/{route_action}"
+    code, data = _admin(base, endpoint, "POST")
+    if code is None:
+        _err(f"cannot reach router at {base}: {data}")
+        _err("adapter management needs the router running: llm-router run")
+        return 3
+    if code == 404:
+        _err(f"the router at {base} does not support adapter management (HTTP {code}).")
+        _err("it is an older version — restart it to pick up this one: "
+             "llm-router stop && llm-router run")
+        return 1
+    if code != 200:
+        _err(f"adapter {action} '{name}' failed ({code}): {data}")
+        return 1
+    # persist the enabled flag so the state survives a router restart
+    try:
+        cfg_path = resolve_config(args.config)
+        wres = set_adapter_enabled(os.fspath(cfg_path), name, enabled=(action == "run"))
+        if not wres.get("ok"):
+            _err(f"note: adapter {action}d, but the config was NOT updated "
+                 f"({wres.get('error')}); it will not autostart on router restart")
+    except Exception as e:
+        _err(f"note: could not persist the adapter's enabled flag: {e}")
+    a = next((x for x in (data or {}).get("adapters", []) if x.get("name") == name), None)
+    if action == "run":
+        if a and a.get("external"):
+            _err(f"adapter '{name}' was already running under another supervisor "
+                 f"(external); the router reports it but does not own it. "
+                 f"enabled=yes, so it will be picked up on router boot too.")
+        else:
+            _err(f"adapter '{name}' started"
+                 + (f" (pid {a['pid']})" if a and a.get("pid") else "")
+                 + " — enabled=yes, it will autostart with the router")
+    else:
+        if a and a.get("running") and a.get("external"):
+            _err(f"adapter '{name}' is external (not started by the router); "
+                 f"left running. enabled=no, so the router will not autostart it.")
+        else:
+            _err(f"adapter '{name}' stopped — enabled=no")
+    return 0
+
+
 # ---------------------------------------------------------------------- read-only
 def cmd_check(args) -> int:
     cfg_path = resolve_config(args.config)
@@ -1429,6 +1522,47 @@ alternative. Use
 - **Logs** — watch a router's log, or any running LLM's own log, live. Click a
   "Watch" button to start; it turns into a "Stop watching" button to stop it.
 - Dark/light theme. Most controls have a `?` tooltip explaining them on hover.
+"""
+
+HELP["adapter"] = """# llm-router adapter
+
+Manage **adapter processes** — small stdlib-only HTTP servers the router runs
+alongside the models, translating one client's API into the router's
+OpenAI-compatible `/v1`. The **Codex** adapter exposes the router to the
+ChatGPT/Codex desktop app (Responses API → chat completions, GPT-style model
+aliases); it is bundled and always *available*.
+
+Adapters are managed through the **running router** (its admin API), like
+`switch` / `stop-model`. `run`/`stop` also flip the adapter's `enabled` flag in
+the config, so its state survives a router restart (`enabled` adapters autostart
+on boot). An adapter already running under another supervisor (e.g. the
+launchd `codex-adapter` job) is **adopted as external**: the router reports it
+but never kills it.
+
+## Usage
+
+    llm-router adapter run <name>      # start + enable (e.g. `adapter run codex`)
+    llm-router adapter stop <name>     # stop + disable
+    llm-router adapter status          # list adapters + live state
+    llm-router adapter list            # same as status
+
+## Arguments
+
+| arg      | description |
+|---|---|
+| `action` | `run`, `stop`, `status`, or `list` |
+| `name`   | adapter name for `run`/`stop` (currently: `codex`) |
+| `-c, --config P` | config file (default: auto-resolved) |
+| `--base-url U`   | full router base URL (single instance) |
+| `--host H` / `--port N` | router host/port (default: from config) |
+
+## Notes
+
+- Needs the router running (`llm-router run`). If it answers 404, the router is
+  an older version — restart it (`llm-router stop && llm-router run`).
+- The dashboard's **Adapters** tab is the same controls as toggles.
+- Configure an adapter's port/listen/config under the config's `adapters:`
+  section (all optional; `codex` defaults to `0.0.0.0:8790`).
 """
 
 
@@ -2029,6 +2163,17 @@ def main(argv=None) -> int:
     p.add_argument("--port", type=int, default=None)
     p.add_argument("--base-url", default=None)
     p.set_defaults(func=cmd_switch)
+
+    p = sub.add_parser("adapter", help="manage adapter processes (e.g. the Codex app adapter): run/stop/status")
+    p.add_argument("action", choices=["run", "stop", "status", "list"],
+                   help="run/stop an adapter, or list/status them")
+    p.add_argument("name", nargs="?", default=None,
+                   help="adapter name for run/stop (currently: codex)")
+    p.add_argument("--config", "-c", default=None)
+    p.add_argument("--host", default=None)
+    p.add_argument("--port", type=int, default=None)
+    p.add_argument("--base-url", default=None)
+    p.set_defaults(func=cmd_adapter)
 
     args = parser.parse_args(argv)
     if not getattr(args, "command", None):

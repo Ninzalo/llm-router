@@ -1,0 +1,40 @@
+{
+  "listen": {
+    "host": "0.0.0.0",
+    "port": 8790
+  },
+  "upstream": "http://127.0.0.1:8787/v1",
+  "api_key": null,
+  "upstream_api_key": null,
+  "embedding_model": "qwen3-embedding",
+  "fallback_to_default": true,
+  "default_model": "gpt-6.3-astra",
+  "request_timeout": 600,
+  "store_limit": 64,
+  "models": {
+    "gpt-6.3-astra": {
+      "upstream": "Qwen4-35B-A3B:Q4_XL",
+      "description": "Flagship (Qwen4-35B-A3B Q4_XL, 256K ctx)"
+    },
+    "gpt-6.3": {
+      "upstream": "Qwen4-35B-A3B:Q4_XL",
+      "description": "Flagship alias"
+    },
+    "gpt-6-luna": {
+      "upstream": "Qwen4-35B-A3B:Q4_XL",
+      "description": "Flagship alias"
+    },
+    "gpt-5.6-sol": {
+      "upstream": "Qwen3.8-27B:UD-Q4_K_XL",
+      "description": "Qwen3.8-27B UD-Q4_K_XL, 256K ctx"
+    },
+    "gpt-5.6-terra": {
+      "upstream": "Qwen3.8-27B:UD-Q4_K_M",
+      "description": "Qwen3.8-27B UD-Q4_K_M, 128K ctx"
+    },
+    "gpt-5.5": {
+      "upstream": "Qwen3.8-27B:UD-Q4_K_M",
+      "description": "Qwen3.8-27B UD-Q4_K_M, 128K ctx"
+    }
+  }
+}

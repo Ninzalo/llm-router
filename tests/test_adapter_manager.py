@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""
+Adapter integration tests — the codex adapter managed by the router.
+
+Covers the pieces added for `llm-router adapter run|stop|status` and the
+dashboard's Adapters tab:
+
+  * config parsing of the optional `adapters:` section (defaults, overrides,
+    validation errors) and the built-in adapter registry — codex is available
+    WITHOUT a config section; a config entry overrides its defaults, and a
+    config entry for a non-builtin name is honoured too;
+  * set_adapter_enabled — the atomic single-key writer shared by the CLI and
+    the dashboard toggle: preserves the rest of the document, validates with
+    load_config before committing, keeps a .bak, and refuses to commit a config
+    that won't load (leaving the original untouched);
+  * the AdapterManager lifecycle against the REAL vendored codex adapter on an
+    isolated 18xxx port: start (spawn + health), stop (owned -> killed),
+    adopt-external (a process already on the port is reported, NEVER killed),
+    shutdown (stops owned only), and reconcile (the boot-autostart / toggle
+    path: enabled+stopped -> start, disabled+owned -> stop, launch-config
+    change -> restart);
+  * an end-to-end router-admin integration test: a test router started with the
+    adapter enabled autostarts it on boot, and the /admin/adapters start/stop
+    routes act on it (unknown adapter -> 400).
+
+Isolated 18xxx ports only. Never touches the real router (:8787), the live
+launchd codex adapter (:8790), or the splash/llama servers (:8080/:8081).
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+import httpx
+import yaml
+
+ROOT = os.path.dirname(os.path.abspath(__file__))          # tests/
+# Make any `python3 ...` model commands in a config resolve to THIS interpreter.
+os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
+PY = sys.executable
+
+from llm_router.config import RouterConfig, AdapterSpec, load_config, set_adapter_enabled
+from llm_router.adapter_manager import (
+    AdapterManager, AdapterNotReady, BUILTIN_ADAPTERS,
+    _module_exists, _bundled_config_path,
+)
+
+ADAPTER_PORT = 18790      # isolated test port — NOT the live launchd adapter's 8790
+ROUTER_PORT = 18787       # fake upstream port handed to the adapter
+ROUTER_ADMIN_PORT = 18788 # test router port for the integration test
+
+PASSED = 0
+FAILED = 0
+
+
+def check(cond, label, detail=""):
+    global PASSED, FAILED
+    if cond:
+        PASSED += 1
+        print(f"PASS: {label}")
+    else:
+        FAILED += 1
+        print(f"FAIL: {label}" + (f"  [{detail}]" if detail else ""))
+
+
+def free_port(port: int) -> None:
+    """Kill any leftover adapter bound to `port` (previous run / stray)."""
+    subprocess.run(["pkill", "-f", f"llm_router.adapters.codex.*--port {port}\\b"],
+                   capture_output=True)
+    time.sleep(0.3)
+
+
+def wait_health(port: int, tries: int = 60, delay: float = 0.25) -> bool:
+    """True once http://127.0.0.1:<port>/health answers 200 (router or adapter)."""
+    for _ in range(tries):
+        try:
+            if httpx.get(f"http://127.0.0.1:{port}/health", timeout=2.0).status_code == 200:
+                return True
+        except Exception:
+            pass
+        time.sleep(delay)
+    return False
+
+
+def kill_tree(p) -> None:
+    if p is None:
+        return
+    try:
+        os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+    except Exception:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+    try:
+        p.wait(timeout=6)
+    except Exception:
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def make_cfg(tmp: str) -> RouterConfig:
+    """A RouterConfig with the codex adapter on the isolated test port."""
+    cfg = RouterConfig(
+        host="127.0.0.1", port=ROUTER_PORT,
+        adapters={"codex": AdapterSpec(name="codex", enabled=False,
+                                       port=ADAPTER_PORT, listen="127.0.0.1")},
+    )
+    cfg.log_dir = tmp
+    cfg.base_dir = tmp
+    cfg.source = ""
+    cfg.shutdown_grace = 5.0
+    return cfg
+
+
+def codex_of(am: AdapterManager) -> dict:
+    for a in am.status()["adapters"]:
+        if a["name"] == "codex":
+            return a
+    return {}
+
+
+def base_cfg(adapters=None) -> dict:
+    """A minimal VALID config dict; `adapters` omitted when None."""
+    d = {
+        "router": {"host": "127.0.0.1", "port": ROUTER_PORT, "default_model": "m1"},
+        "models": [{"name": "m1", "upstream_model": "m1", "context_length": 131072,
+                    "command": "python3 mock_llm.py --host 127.0.0.1 --port 18080 --model m1"}],
+    }
+    if adapters is not None:
+        d["adapters"] = adapters
+    return d
+
+
+def write_cfg(path: str, d: dict) -> None:
+    with open(path, "w") as f:
+        yaml.safe_dump(d, f, sort_keys=False)
+
+
+# --------------------------------------------------------------- unit tests
+def test_config_parse(tmp):
+    p = os.path.join(tmp, "cfg_ok.yaml")
+    write_cfg(p, base_cfg({"codex": {"enabled": True, "port": ADAPTER_PORT,
+                                     "listen": "127.0.0.1"}}))
+    cfg = load_config(p)
+    a = cfg.adapters.get("codex")
+    check(a is not None, "config: adapters section parsed into AdapterSpec")
+    check(a is not None and a.enabled is True, "config: enabled flag parsed", str(a))
+    check(a is not None and a.port == ADAPTER_PORT, "config: port parsed", str(a))
+    check(a is not None and a.listen == "127.0.0.1", "config: listen parsed", str(a))
+    check(a is not None and a.config is None, "config: config defaults to bundled (None)", str(a))
+
+    # defaults when only the name is given
+    p_d = os.path.join(tmp, "cfg_defaults.yaml")
+    write_cfg(p_d, base_cfg({"codex": {}}))
+    ad = load_config(p_d).adapters.get("codex")
+    check(ad is not None and ad.port == 8790, "config: adapter port defaults to 8790", str(ad))
+    check(ad is not None and ad.listen == "0.0.0.0", "config: adapter listen defaults to 0.0.0.0", str(ad))
+    check(ad is not None and ad.enabled is False, "config: adapter enabled defaults to False", str(ad))
+
+    # no adapters section -> empty dict, but the built-in codex is still available
+    p_none = os.path.join(tmp, "cfg_none.yaml")
+    write_cfg(p_none, base_cfg(None))
+    cfg_none = load_config(p_none)
+    check(cfg_none.adapters == {}, "config: missing adapters section -> empty dict")
+    check("codex" in AdapterManager(cfg_none).available_specs(),
+          "registry: built-in codex available without a config section")
+
+    # invalid port (non-numeric) -> ValueError
+    p_bad = os.path.join(tmp, "cfg_bad_port.yaml")
+    write_cfg(p_bad, base_cfg({"codex": {"port": "not-an-int"}}))
+    try:
+        load_config(p_bad)
+        check(False, "config: non-numeric adapter port rejected")
+    except ValueError:
+        check(True, "config: non-numeric adapter port rejected")
+
+    # non-positive port -> ValueError
+    p_neg = os.path.join(tmp, "cfg_neg_port.yaml")
+    write_cfg(p_neg, base_cfg({"codex": {"port": 0}}))
+    try:
+        load_config(p_neg)
+        check(False, "config: zero adapter port rejected")
+    except ValueError:
+        check(True, "config: zero adapter port rejected")
+
+    # adapters section that is not a mapping -> ValueError
+    p_list = os.path.join(tmp, "cfg_list.yaml")
+    write_cfg(p_list, base_cfg(["codex"]))
+    try:
+        load_config(p_list)
+        check(False, "config: non-mapping adapters section rejected")
+    except ValueError:
+        check(True, "config: non-mapping adapters section rejected")
+
+
+def test_set_adapter_enabled(tmp):
+    # 1. flip an existing entry, preserve the rest, keep a .bak
+    p = os.path.join(tmp, "cfg_toggle.yaml")
+    write_cfg(p, base_cfg({"codex": {"enabled": False, "port": ADAPTER_PORT}}))
+    r = set_adapter_enabled(p, "codex", True)
+    check(r.get("ok") is True, "set_adapter_enabled: enable returns ok", str(r))
+    after = yaml.safe_load(open(p))
+    check(after["adapters"]["codex"]["enabled"] is True, "set_adapter_enabled: enabled flipped True")
+    check(after["adapters"]["codex"]["port"] == ADAPTER_PORT, "set_adapter_enabled: port preserved")
+    check(after["router"]["default_model"] == "m1", "set_adapter_enabled: router preserved")
+    check(len(after["models"]) == 1, "set_adapter_enabled: models preserved")
+    check(os.path.exists(p + ".bak"), "set_adapter_enabled: .bak backup created")
+    check(not os.path.exists(p + ".tmp"), "set_adapter_enabled: no .tmp left behind")
+    try:
+        load_config(p)
+        valid = True
+    except Exception:
+        valid = False
+    check(valid, "set_adapter_enabled: written config still loads")
+
+    # 2. creates the entry when the config has no adapters section at all
+    p2 = os.path.join(tmp, "cfg_create.yaml")
+    write_cfg(p2, base_cfg(None))
+    r2 = set_adapter_enabled(p2, "codex", True)
+    check(r2.get("ok") is True, "set_adapter_enabled: creates entry when absent", str(r2))
+    after2 = yaml.safe_load(open(p2))
+    check(after2.get("adapters", {}).get("codex", {}).get("enabled") is True,
+          "set_adapter_enabled: new adapter entry written")
+
+    # 3. refuses to commit a config that won't validate (original untouched)
+    p3 = os.path.join(tmp, "cfg_invalid.yaml")
+    bad = base_cfg({"codex": {"enabled": False}})
+    bad["router"]["default_model"] = "does-not-exist"   # load_config would reject
+    write_cfg(p3, bad)
+    before = open(p3).read()
+    r3 = set_adapter_enabled(p3, "codex", True)
+    check(r3.get("ok") is False, "set_adapter_enabled: invalid config rejected", str(r3))
+    check(open(p3).read() == before, "set_adapter_enabled: original untouched on rejection")
+    check(not os.path.exists(p3 + ".tmp"), "set_adapter_enabled: no .tmp left on rejection")
+
+
+def test_registry_status(tmp):
+    cfg = make_cfg(tmp)
+    am = AdapterManager(cfg)
+    specs = am.available_specs()
+    check("codex" in specs, "registry: codex in available_specs")
+    check(specs.get("codex") is not None and specs["codex"].port == ADAPTER_PORT,
+          "registry: config override port used", str(specs.get("codex")))
+    check("codex" in BUILTIN_ADAPTERS, "registry: codex is a built-in")
+    check(_module_exists("codex"), "registry: codex module file exists")
+    check(os.path.exists(_bundled_config_path("codex")), "registry: bundled codex config exists")
+
+    st = am.status()
+    check(isinstance(st.get("adapters"), list), "status: shape has an adapters list")
+    c = codex_of(am)
+    check(c.get("running") is False, "status: codex not running initially")
+    check(c.get("enabled") is False, "status: codex disabled initially (from cfg)")
+    check(c.get("managed") is False, "status: codex not managed initially")
+    check(c.get("external") is False, "status: codex not external initially")
+    check(c.get("builtin") is True, "status: codex marked builtin")
+    check(c.get("port") == ADAPTER_PORT and c.get("listen") == "127.0.0.1",
+          "status: codex port/listen reported")
+    check(all(k in c for k in ("state", "pid", "log_path")),
+          "status: codex has state/pid/log_path")
+
+    # a custom (non-builtin) config adapter is honoured in the list
+    cfg3 = make_cfg(tmp)
+    cfg3.adapters["myadapter"] = AdapterSpec(name="myadapter", port=18791)
+    am3 = AdapterManager(cfg3)
+    check("myadapter" in am3.available_specs(), "registry: custom config adapter listed")
+    check(any(x["name"] == "myadapter" for x in am3.status()["adapters"]),
+          "status: custom config adapter listed")
+
+
+# ----------------------------------------------------- lifecycle (real adapter)
+async def test_lifecycle(tmp):
+    free_port(ADAPTER_PORT)
+    cfg = make_cfg(tmp)
+    am = AdapterManager(cfg)
+    ext = None
+    try:
+        # --- start: spawn + health ---
+        try:
+            await am.start("codex")
+            check(True, "lifecycle: start codex raises no AdapterNotReady")
+        except AdapterNotReady as e:
+            check(False, "lifecycle: start codex", str(e))
+        check(wait_health(ADAPTER_PORT), "lifecycle: adapter /health answers after start")
+        c = codex_of(am)
+        check(c.get("running") is True, "lifecycle: codex running after start", str(c))
+        check(c.get("managed") is True, "lifecycle: codex is router-managed (owned)", str(c))
+        check(c.get("external") is False, "lifecycle: codex not external (we spawned it)", str(c))
+        check(isinstance(c.get("pid"), int), "lifecycle: codex has a pid", str(c.get("pid")))
+        check(os.path.exists(os.path.join(tmp, "adapter-codex.log")), "lifecycle: adapter log written")
+
+        # --- stop: owned -> killed ---
+        stopped = await am.stop("codex")
+        check(stopped is True, "lifecycle: stop owned adapter returns True")
+        check(not wait_health(ADAPTER_PORT, tries=10), "lifecycle: /health gone after stop")
+        c = codex_of(am)
+        check(c.get("running") is False, "lifecycle: codex stopped", str(c))
+        check(c.get("managed") is False, "lifecycle: codex no longer managed after stop", str(c))
+
+        # --- adopt-external: a process already on the port is adopted, never killed ---
+        free_port(ADAPTER_PORT)
+        log = open(os.path.join(tmp, "ext_adapter.log"), "wb")
+        ext = subprocess.Popen(
+            [PY, "-m", "llm_router.adapters.codex", "--config", _bundled_config_path("codex"),
+             "--host", "127.0.0.1", "--port", str(ADAPTER_PORT),
+             "--upstream", "http://127.0.0.1:1/v1"],
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            start_new_session=True, cwd=tmp)
+        check(wait_health(ADAPTER_PORT), "lifecycle: external adapter came up on the port")
+        try:
+            await am.start("codex")
+            check(True, "lifecycle: start adopts the external adapter (no error)")
+        except AdapterNotReady as e:
+            check(False, "lifecycle: start adopts external", str(e))
+        c = codex_of(am)
+        check(c.get("running") is True, "lifecycle: adopted codex reported running", str(c))
+        check(c.get("external") is True, "lifecycle: adopted codex is external", str(c))
+        check(c.get("managed") is False, "lifecycle: adopted codex NOT router-managed", str(c))
+        check(c.get("pid") is None, "lifecycle: adopted pid is None (router didn't spawn it)",
+              str(c.get("pid")))
+        # stop must NOT kill the external process
+        stopped = await am.stop("codex")
+        check(stopped is False, "lifecycle: stop on external returns False (not owned)")
+        check(wait_health(ADAPTER_PORT, tries=10), "lifecycle: external STILL running after manager stop")
+        check(ext.poll() is None, "lifecycle: external process still alive after manager stop")
+    finally:
+        if ext is not None:
+            kill_tree(ext)
+        await am.shutdown()
+        free_port(ADAPTER_PORT)
+
+
+async def test_reconcile(tmp):
+    free_port(ADAPTER_PORT)
+    cfg = make_cfg(tmp)      # enabled=False
+    am = AdapterManager(cfg)
+    try:
+        # disabled + stopped -> reconcile leaves it stopped (no autostart)
+        await am.reconcile()
+        check(codex_of(am).get("running") is False, "reconcile: disabled adapter not autostarted")
+
+        # enable -> reconcile starts it (the boot-autostart / toggle-on path)
+        cfg.adapters["codex"].enabled = True
+        await am.reconcile()
+        check(wait_health(ADAPTER_PORT), "reconcile: enabling + reconcile autostarts the adapter")
+        c = codex_of(am)
+        check(c.get("running") is True and c.get("managed") is True,
+              "reconcile: adapter running+managed after enable", str(c))
+
+        # disable -> reconcile stops the owned adapter (the toggle-off path)
+        cfg.adapters["codex"].enabled = False
+        await am.reconcile()
+        check(not wait_health(ADAPTER_PORT, tries=10), "reconcile: disabling + reconcile stops the adapter")
+        check(codex_of(am).get("running") is False, "reconcile: adapter stopped after disable",
+              str(codex_of(am)))
+
+        # re-enable, then change the launch config -> owned adapter is restarted
+        cfg.adapters["codex"].enabled = True
+        await am.reconcile()
+        check(wait_health(ADAPTER_PORT), "reconcile: re-enabled adapter started again")
+        old_pid = codex_of(am).get("pid")
+        cfg.adapters["codex"].port = ADAPTER_PORT + 1
+        await am.reconcile()
+        check(not wait_health(ADAPTER_PORT, tries=6), "reconcile: old port freed after launch-config change")
+        check(wait_health(ADAPTER_PORT + 1, tries=20), "reconcile: adapter restarted on the new port")
+        new_pid = codex_of(am).get("pid")
+        check(old_pid != new_pid, "reconcile: launch-config change restarted the process",
+              f"{old_pid} vs {new_pid}")
+    finally:
+        await am.shutdown()
+        free_port(ADAPTER_PORT)
+        free_port(ADAPTER_PORT + 1)
+
+
+# ------------------------------------------------- router-admin integration
+async def test_router_admin(tmp):
+    free_port(ADAPTER_PORT)
+    cfg_path = os.path.join(tmp, "router_cfg.yaml")
+    d = base_cfg({"codex": {"enabled": True, "port": ADAPTER_PORT, "listen": "127.0.0.1"}})
+    d["router"]["port"] = ROUTER_ADMIN_PORT
+    d["router"]["preload"] = False        # no model startup — adapters only
+    d["router"]["log_dir"] = tmp
+    write_cfg(cfg_path, d)
+
+    rlog = open(os.path.join(tmp, "router.log"), "ab")
+    router = subprocess.Popen(
+        [PY, "-m", "llm_router", "serve", "--config", cfg_path, "--port", str(ROUTER_ADMIN_PORT)],
+        stdout=rlog, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        start_new_session=True, cwd=ROOT)
+    base = f"http://127.0.0.1:{ROUTER_ADMIN_PORT}"
+    try:
+        check(wait_health(ROUTER_ADMIN_PORT, tries=80), "router-admin: test router came up")
+
+        # the enabled adapter is autostarted on boot (background reconcile task)
+        check(wait_health(ADAPTER_PORT, tries=40),
+              "router-admin: enabled adapter autostarted on router boot")
+        st = httpx.get(base + "/admin/adapters", timeout=5).json()
+        c = next((a for a in st.get("adapters", []) if a["name"] == "codex"), {})
+        check(c.get("running") is True, "router-admin: codex running (autostarted)", str(c))
+        check(c.get("managed") is True, "router-admin: autostarted codex is router-managed", str(c))
+
+        # stop via the admin API
+        r = httpx.post(base + "/admin/adapters/codex/stop", timeout=30)
+        check(r.status_code == 200, "router-admin: POST stop -> 200", str(r.status_code))
+        c = next((a for a in r.json().get("adapters", []) if a["name"] == "codex"), {})
+        check(c.get("running") is False, "router-admin: codex stopped via admin API", str(c))
+        check(not wait_health(ADAPTER_PORT, tries=10), "router-admin: /health gone after admin stop")
+
+        # start via the admin API
+        r = httpx.post(base + "/admin/adapters/codex/start", timeout=30)
+        check(r.status_code == 200, "router-admin: POST start -> 200", str(r.status_code))
+        check(wait_health(ADAPTER_PORT, tries=40), "router-admin: adapter running after admin start")
+
+        # unknown adapter -> 400 (with the available list)
+        r = httpx.post(base + "/admin/adapters/nope/start", timeout=10)
+        check(r.status_code == 400, "router-admin: unknown adapter -> 400", str(r.status_code))
+        check("codex" in (r.json().get("available") or []),
+              "router-admin: 400 lists available adapters")
+    finally:
+        kill_tree(router)
+        rlog.close()
+        free_port(ADAPTER_PORT)
+
+
+async def main():
+    with tempfile.TemporaryDirectory(prefix="adapter_test_") as tmp:
+        test_config_parse(tmp)
+        test_set_adapter_enabled(tmp)
+        test_registry_status(tmp)
+        await test_lifecycle(tmp)
+        await test_reconcile(tmp)
+        await test_router_admin(tmp)
+    print(f"\n=== {PASSED} passed, {FAILED} failed ===")
+    sys.exit(1 if FAILED else 0)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

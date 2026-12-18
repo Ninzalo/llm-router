@@ -58,6 +58,14 @@ function makeData(running) {
       { id: "router-18590", kind: "router", label: "router :18590", exists: true },
       { id: "llm-18501", kind: "llm", label: "qwen-local (:18501)", exists: true }
     ] },
+    adapters: {
+      ok: true, port: 18590,
+      adapters: [
+        { name: "codex", enabled: false, port: 8790, listen: "0.0.0.0",
+          running: false, managed: false, external: false, builtin: true,
+          state: null, pid: null, log_path: "/tmp/logs/adapter-codex.log" }
+      ]
+    },
     calls: []   // records (url, method, body) for action assertions
   };
 }
@@ -97,6 +105,8 @@ function buildDom(data) {
         else if (url === "/api/dashboard/restart") out = { ok: true, restarting: true, host: "127.0.0.1", port: 18590 };
         else if (url === "/api/run-instance") out = { ok: true, port: 18591, launch_pid: 99 };
         else if (url === "/api/rates/clear") out = { ok: true, cleared: 2 };
+        else if (String(url).startsWith("/api/adapters?")) out = data.adapters;
+        else if (method === "POST" && url === "/api/adapters/toggle") out = { ok: true, name: (body || {}).name, enabled: (body || {}).enabled };
         else out = { ok: true };
         return { ok: true, status: 200, json: async () => out, text: async () => JSON.stringify(out) };
       };
@@ -127,7 +137,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("removed: 'Current prompt' metric tooltip gone", !tipSet.has("Most recent prompt-processing speed (tokens/sec) — how fast this instance is chewing through the prompt."));
   // Task 1: Overview -> Running Instances -> active model badge tooltip removed
   check("task1: active-model tooltip removed from tip set", !tipSet.has("This model is the instance's active model — /v1 requests are routed to it right now."));
-  check("4 tabs present", d.querySelectorAll(".tabs button").length === 4);
+  check("5 tabs present", d.querySelectorAll(".tabs button").length === 5);
+  check("adapters tab present", !!d.querySelector('.tabs button[data-tab="adapters"]'));
 
   // overview rendering
   check("instance card rendered", d.querySelectorAll("#instances .card").length === 1);
@@ -715,6 +726,37 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("dashboard Restart -> busy state on the button",
         /restarting/.test(dH.querySelector("#dashRestartBtn").textContent));
   domH.window.close();
+
+  /* ---------- Adapters tab (rendering + toggle) ---------- */
+  console.log("Scenario: Adapters tab");
+  const AD = makeData(true);
+  const domAd = buildDom(AD);
+  const wAd = domAd.window, dAd = wAd.document;
+  await sleep(500); // let init() resolve its fetches
+  check("adapters: tab button present", !!dAd.querySelector('.tabs button[data-tab="adapters"]'));
+  dAd.querySelector('.tabs button[data-tab="adapters"]').click();
+  await sleep(250); // let refreshAdapters fetches resolve
+  check("adapters: section activated on tab click",
+        dAd.querySelector("#tab-adapters").classList.contains("active"));
+  check("adapters: instance selector populated for the running instance",
+        dAd.querySelector("#adapterInst").options.length === 1
+        && dAd.querySelector("#adapterInst").value === "18590");
+  const adRow = dAd.querySelector('#adapters [data-adapter-toggle="codex"]');
+  check("adapters: codex row rendered with a toggle", !!adRow);
+  check("adapters: toggle unchecked when the adapter is disabled", !!adRow && adRow.checked === false);
+  const adText = dAd.querySelector("#adapters").textContent;
+  check("adapters: row shows the adapter port :8790", /:8790/.test(adText));
+  check("adapters: row shows a stopped badge", /stopped/.test(adText));
+  check("adapters: row shows the not-started-by-router owner state",
+        /not started by the router/.test(adText));
+  // flip the toggle on -> persists the enabled flag + starts via the router
+  adRow.checked = true;
+  adRow.dispatchEvent(new wAd.Event("change"));
+  await sleep(200);
+  check("adapters: toggle -> POST /api/adapters/toggle {port:18590, name:'codex', enabled:true}",
+        AD.calls.some(c => c.url === "/api/adapters/toggle" && c.method === "POST"
+          && c.body && c.body.port === 18590 && c.body.name === "codex" && c.body.enabled === true));
+  domAd.window.close();
 
   console.log(`\nRESULT: ${passes} passed, ${failures} failed`);
   process.exit(failures ? 1 : 0);

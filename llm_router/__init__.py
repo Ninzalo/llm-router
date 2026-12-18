@@ -1,2 +1,2 @@
 """llm-router: an OpenAI-compatible router/manager for local LLM backends."""
-__version__ = "1.18.2"
+__version__ = "1.19.0"

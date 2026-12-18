@@ -52,3 +52,28 @@ dashboard:                   # defaults for `llm-router dashboard` (also editabl
   host: 127.0.0.1
   port: 8799
   browser: true              # auto-open the browser on start (override per run: --no-browser)
+
+# ---------------------------------------------------------------------------
+# Adapters (optional)
+# ---------------------------------------------------------------------------
+# Adapters are small translation servers the router runs alongside your models
+# as managed subprocesses. The built-in `codex` adapter exposes the router's
+# OpenAI-compatible /v1 to the ChatGPT/Codex desktop app (which speaks the
+# Responses API). It is BUILT IN: always listed on the dashboard's Adapters tab
+# and via `llm-router adapter list`, with NO config needed. This section only
+# overrides its settings and sets whether it autostarts on boot.
+#
+#   llm-router adapter run codex     # start it now + enable autostart on boot
+#   llm-router adapter stop codex    # stop it now + disable autostart
+#   llm-router adapter status        # list adapters and their state
+#
+# The dashboard's Adapters tab has the same per-adapter toggles. An adapter
+# already running under another supervisor (e.g. a launchd job) is adopted as
+# external: reported, but never stopped by the router.
+#
+# adapters:
+#   codex:
+#     enabled: false          # autostart this adapter when the router boots
+#     port: 8790              # the port the adapter listens on
+#     listen: 0.0.0.0         # bind address (use 127.0.0.1 to keep it local-only)
+#     # config: codex.json    # adapter config file; omitted = the bundled default

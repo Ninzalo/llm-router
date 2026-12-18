@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -119,6 +120,24 @@ class DashboardConfig:
 
 
 @dataclass
+class AdapterSpec:
+    """A managed adapter process (e.g. the Codex app adapter).
+
+    Adapters are small stdlib-only HTTP servers the router starts/stops as
+    subprocesses (like models). An adapter translates one client's API surface
+    (the Codex app's Responses API) into the router's OpenAI-compatible /v1 and
+    forwards — it never participates in the model lifecycle. ``enabled`` gates
+    autostart on router boot; the dashboard toggle and ``llm-router adapter
+    run|stop`` flip it and act immediately.
+    """
+    name: str
+    enabled: bool = False
+    port: int = 8790
+    listen: str = "0.0.0.0"
+    config: Optional[str] = None   # adapter JSON config path; None = bundled default
+
+
+@dataclass
 class RouterConfig:
     host: str = "127.0.0.1"
     port: int = 8787
@@ -132,6 +151,7 @@ class RouterConfig:
     preload: bool = True              # preload the default model on start (override: --preload/--no-preload)
     shutdown_grace: float = 10.0
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)  # web dashboard defaults
+    adapters: dict[str, AdapterSpec] = field(default_factory=dict)  # managed adapter processes
     models: list[ModelSpec] = field(default_factory=list)
     raw: dict = field(default_factory=dict)
     source: str = ""    # absolute path of the config file
@@ -232,6 +252,28 @@ def load_config(path: str) -> RouterConfig:
         browser=bool(d.get("browser", True)),
     )
 
+    adapters_raw = data.get("adapters", {}) or {}
+    if not isinstance(adapters_raw, dict):
+        raise ValueError("config 'adapters' section must be a mapping of name -> settings")
+    adapters: dict[str, AdapterSpec] = {}
+    for aname, a in adapters_raw.items():
+        a = a or {}
+        if not isinstance(a, dict):
+            raise ValueError(f"adapters.{aname} must be a mapping")
+        try:
+            aport = int(a.get("port", 8790))
+        except (TypeError, ValueError):
+            raise ValueError(f"adapters.{aname}.port must be an integer (got {a.get('port')!r})")
+        if aport <= 0:
+            raise ValueError(f"adapters.{aname}.port must be a positive integer")
+        adapters[str(aname)] = AdapterSpec(
+            name=str(aname),
+            enabled=bool(a.get("enabled", False)),
+            port=aport,
+            listen=str(a.get("listen", "0.0.0.0")),
+            config=(str(a["config"]) if a.get("config") else None),
+        )
+
     cfg = RouterConfig(
         host=str(r.get("host", "127.0.0.1")),
         port=int(r.get("port", 8787)),
@@ -245,6 +287,7 @@ def load_config(path: str) -> RouterConfig:
         preload=bool(r.get("preload", True)),
         shutdown_grace=float(r.get("shutdown_grace", 10.0)),
         dashboard=dash_cfg,
+        adapters=adapters,
         models=models,
         raw=data,
     )
@@ -266,3 +309,54 @@ def load_config(path: str) -> RouterConfig:
     cfg.log_dir = os.path.abspath(cfg.log_dir)
     os.makedirs(cfg.log_dir, exist_ok=True)
     return cfg
+
+
+def set_adapter_enabled(path: str, name: str, enabled: bool) -> dict:
+    """Set ``adapters.<name>.enabled`` in the config file at *path*, atomically.
+
+    A read-modify-write of that single key: everything else in the document
+    (router, models, dashboard, other adapters) is preserved verbatim. The new
+    content is validated with :func:`load_config` before the live file is
+    replaced, and a ``.bak`` copy of the previous version is kept — the same
+    contract the dashboard's config editor uses. Returns ``{"ok": True,
+    "path": ...}`` or ``{"ok": False, "error": ...}``.
+
+    Used by ``llm-router adapter run|stop`` and the dashboard's Adapters toggle
+    so the ``enabled`` flag (which gates autostart on router boot) stays
+    consistent no matter which control flips it.
+    """
+    if not os.path.exists(path):
+        return {"ok": False, "error": f"no config file at {path}"}
+    try:
+        with open(path, encoding="utf-8") as f:
+            existing = yaml.safe_load(f.read())
+        if not isinstance(existing, dict):
+            return {"ok": False, "error": "config root is not a mapping"}
+    except Exception as e:
+        return {"ok": False, "error": f"cannot read config: {e}"}
+    adapters = existing.get("adapters")
+    if not isinstance(adapters, dict):
+        adapters = {}
+    spec = adapters.get(name)
+    spec = dict(spec) if isinstance(spec, dict) else {}
+    spec["enabled"] = bool(enabled)
+    adapters[name] = spec
+    existing["adapters"] = adapters
+    text = yaml.safe_dump(existing, sort_keys=False, allow_unicode=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    try:
+        load_config(tmp)  # validate before committing
+    except Exception as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return {"ok": False, "error": str(e)}
+    try:
+        shutil.copy2(path, path + ".bak")
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    return {"ok": True, "path": path}

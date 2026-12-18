@@ -41,7 +41,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from . import __version__
-from .config import load_config, safe_filename
+from .config import load_config, safe_filename, set_adapter_enabled
 from .__main__ import (
     _is_router_server, _log_file, _pid_alive, _pid_file, _read_pid,
     _running_instances, _state_dir, resolve_config,
@@ -1092,6 +1092,84 @@ def build_dashboard_app() -> FastAPI:
             return JSONResponse({"ok": True, "port": port, "model": model})
         return JSONResponse({"error": body.get("error") or f"router returned {r.status_code}",
                              "port": port, "model": model}, r.status_code)
+
+    @app.get("/api/adapters")
+    def api_adapters(port: int):
+        """Adapter status for a running router instance (proxies its
+        ``/admin/adapters``). Sync ``def`` so the blocking call runs in a worker
+        thread. The Adapters tab targets a running instance — like the model
+        controls — so with no instance on the port there is nothing to report.
+        """
+        inst = next((i for i in _running_instances() if i["port"] == port), None)
+        if inst is None:
+            return JSONResponse({"error": f"no running instance found on port {port}",
+                                 "port": port}, 404)
+        url = f"http://{inst['host']}:{port}/admin/adapters"
+        try:
+            r = httpx.get(url, timeout=30.0)
+        except Exception as e:
+            return JSONResponse({"error": f"instance on :{port} unreachable: {e}",
+                                 "port": port}, 502)
+        try:
+            body = r.json()
+        except Exception:
+            body = {}
+        if r.status_code == 200:
+            return JSONResponse({"ok": True, "port": port,
+                                 "adapters": body.get("adapters", [])})
+        return JSONResponse({"error": body.get("error") or f"router returned {r.status_code}",
+                             "port": port}, r.status_code)
+
+    @app.post("/api/adapters/toggle")
+    def api_adapters_toggle(req: dict):
+        """Flip an adapter's ``enabled`` flag (persisted to the config) AND
+        start/stop it on the running router instance.
+
+        Mirrors the model stop-model proxy: write ``adapters.<name>.enabled``
+        with set_adapter_enabled (atomic, validated, ``.bak`` kept), then proxy
+        ``POST /admin/adapters/<name>/start|stop`` to the instance. With no
+        running instance the config is still updated, so the adapter is picked
+        up on the next router boot. (A sync ``def`` so the blocking calls run in
+        a worker thread.)
+        """
+        if not isinstance(req, dict):
+            return JSONResponse({"error": "json body required"}, 400)
+        port = req.get("port")
+        name = req.get("name")
+        enabled = req.get("enabled")
+        if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
+            return JSONResponse({"error": "port (int) required"}, 400)
+        if not isinstance(name, str) or not name:
+            return JSONResponse({"error": "name (str) required"}, 400)
+        if not isinstance(enabled, bool):
+            return JSONResponse({"error": "enabled (bool) required"}, 400)
+        cfg_path = os.fspath(resolve_config())
+        wres = set_adapter_enabled(cfg_path, name, enabled)
+        if not wres.get("ok"):
+            return JSONResponse({"error": wres.get("error"),
+                                 "port": port, "name": name}, 500)
+        inst = next((i for i in _running_instances() if i["port"] == port), None)
+        if inst is None:
+            return JSONResponse({"ok": True, "port": port, "name": name,
+                                 "enabled": enabled,
+                                 "note": f"config updated; no running instance on :{port}"})
+        action = "start" if enabled else "stop"
+        url = f"http://{inst['host']}:{port}/admin/adapters/{quote(name, safe='')}/{action}"
+        try:
+            r = httpx.post(url, timeout=120.0)
+        except Exception as e:
+            return JSONResponse({"error": f"instance on :{port} unreachable: {e}",
+                                 "port": port, "name": name}, 502)
+        try:
+            body = r.json()
+        except Exception:
+            body = {}
+        if r.status_code == 200:
+            return JSONResponse({"ok": True, "port": port, "name": name,
+                                 "enabled": enabled,
+                                 "adapters": body.get("adapters", [])})
+        return JSONResponse({"error": body.get("error") or f"router returned {r.status_code}",
+                             "port": port, "name": name}, r.status_code)
 
     @app.get("/api/logs")
     async def api_logs():

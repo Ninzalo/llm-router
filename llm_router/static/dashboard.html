@@ -138,6 +138,7 @@
     <button data-tab="run">Run Instance</button>
     <button data-tab="config">Config</button>
     <button data-tab="logs">Logs</button>
+    <button data-tab="adapters">Adapters</button>
   </div>
 
   <!-- "No instances running" pop-up: sits directly below the page selector, full
@@ -233,6 +234,21 @@
       <button class="btn ghost sm" id="refreshLogsBtn" style="margin-bottom:12px">↻ Refresh</button>
       <div class="logs-list" id="logsList"></div>
       <div class="viewer" id="viewer"></div>
+    </div>
+  </section>
+
+  <!-- ============================== ADAPTERS ============================== -->
+  <section class="tab" id="tab-adapters">
+    <div class="card">
+      <h2>Adapters <span class="tip" data-tip="Adapter processes the router runs alongside your models — small translation servers. The Codex adapter exposes the router to the ChatGPT/Codex desktop app. Toggle one to start/stop it and to set whether it autostarts with the router. Adapters are managed through the selected router instance.">?</span></h2>
+      <div class="meta" style="display:flex;align-items:center;gap:8px">
+        <label class="field" style="margin:0" for="adapterInst">Instance</label>
+        <select id="adapterInst" style="max-width:340px"></select>
+        <span class="spacer"></span>
+        <button class="btn ghost sm" id="refreshAdaptersBtn" title="Reload the adapter list">↻ Refresh</button>
+      </div>
+      <div id="adapters" style="margin-top:12px"></div>
+      <div class="status" id="adStatus"></div>
     </div>
   </section>
 </main>
@@ -356,6 +372,7 @@ $$('.tabs button').forEach(b=>b.addEventListener('click',()=>{
   $$('.tab').forEach(t=>t.classList.remove('active')); $('#tab-'+b.dataset.tab).classList.add('active');
   if(b.dataset.tab==='logs') refreshLogs();
   if(b.dataset.tab==='overview') refreshOverview();
+  if(b.dataset.tab==='adapters') refreshAdapters();
 }));
 
 /* ------------------------------ helpers ------------------------------ */
@@ -617,6 +634,95 @@ function startPolling(){
     else updateNoInstPop(d.instances, d.default);   // keep the pop-up current even when the Overview tab is not active
   }, 5000);
 }
+
+/* ------------------------------ adapters ------------------------------ */
+// Adapter processes (e.g. the Codex adapter) are managed through a running
+// router instance, like the model controls. The tab targets one instance
+// (selector); toggling persists `adapters.<name>.enabled` to the config AND
+// starts/stops it via the router. Loaded on tab switch + manual refresh, NOT
+// on the 5s overview poll (it proxies to the router — keep it quiet).
+let adapterPort = null;
+async function refreshAdapters(){
+  let d; try{ d=await jget('/api/instances'); }catch(e){ return; }
+  const sel=$('#adapterInst'); if(!sel) return;
+  const insts=d.instances||[];
+  const prev=adapterPort;
+  sel.innerHTML='';
+  if(!insts.length){
+    sel.innerHTML='<option value="">— no router running —</option>';
+    sel.disabled=true;
+    $('#adapters').innerHTML='<div class="empty">No router instance is running. Adapters are managed through a running router — start one from the Overview or Run Instance tab.</div>';
+    showStatus($('#adStatus'), false, 'No router instance to manage adapters.');
+    adapterPort=null;
+    return;
+  }
+  sel.disabled=false;
+  insts.forEach(i=>{
+    const o=document.createElement('option'); o.value=i.port;
+    o.textContent=`:${i.port}  ${i.base_url}`;
+    sel.appendChild(o);
+  });
+  adapterPort = insts.some(i=>i.port===prev) ? prev : insts[0].port;
+  sel.value=String(adapterPort);
+  await loadAdapters();
+}
+async function loadAdapters(){
+  const port=adapterPort; if(!port) return;
+  let d;
+  try{ d=await jget('/api/adapters?port='+port); }
+  catch(e){ $('#adapters').innerHTML='<div class="empty">Could not load adapters: '+esc(String(e))+'</div>'; return; }
+  if(d.error){ $('#adapters').innerHTML='<div class="empty">'+esc(d.error)+'</div>'; showStatus($('#adStatus'),false,d.error); return; }
+  const list=d.adapters||[];
+  const wrap=$('#adapters'); wrap.innerHTML='';
+  if(!list.length){ wrap.innerHTML='<div class="empty">No adapters available.</div>'; showStatus($('#adStatus'),true,''); return; }
+  list.forEach(a=>wrap.appendChild(renderAdapter(a, port)));
+  showStatus($('#adStatus'), true, '');
+}
+function renderAdapter(a, port){
+  const div=document.createElement('div'); div.className='card'; div.style.background='var(--bg)'; div.style.marginBottom='10px';
+  let runBadge;
+  if(a.state==='starting') runBadge='<span class="badge starting"><span class="dot"></span>starting…</span>';
+  else if(a.state==='stopping') runBadge='<span class="badge stopping"><span class="dot"></span>stopping…</span>';
+  else if(a.running) runBadge=a.external
+    ? '<span class="badge running"><span class="dot"></span>running · external</span>'
+    : '<span class="badge running"><span class="dot"></span>running</span>';
+  else runBadge='<span class="badge stopped"><span class="dot"></span>stopped</span>';
+  const owner = a.external ? 'external — another supervisor owns it; the router reports but never kills it'
+                : (a.managed ? 'router-managed' : 'not started by the router');
+  const html = `<div class="row">
+    <strong>${esc(a.name)}</strong>
+    ${runBadge}
+    <span class="hint">:${a.port} · ${esc(a.listen)}</span>
+    ${a.pid?`<span class="hint">pid ${a.pid}</span>`:''}
+    <span class="spacer"></span>
+    <span class="hint">${esc(owner)}</span>
+    <label class="switch" title="${a.enabled?'Disable: stop the adapter and do not autostart it on router restart':'Enable: start the adapter and autostart it with the router'}">
+      <input type="checkbox" data-adapter-toggle="${esc(a.name)}" data-adapter-port="${port}" ${a.enabled?'checked':''}>
+      <span class="hint">${a.enabled?'enabled':'disabled'}</span>
+    </label>
+  </div>`;
+  div.innerHTML=html;
+  const cb=div.querySelector('[data-adapter-toggle]');
+  if(cb) cb.addEventListener('change',()=>toggleAdapter(a.name, port, cb.checked, cb));
+  return div;
+}
+async function toggleAdapter(name, port, enabled, cb){
+  if(cb) cb.disabled=true;
+  showStatus($('#adStatus'), true, enabled?`Enabling and starting "${name}"…`:`Disabling and stopping "${name}"…`);
+  try{
+    const res=await jsend('/api/adapters/toggle',{port, name, enabled});
+    if(res.ok){
+      const msg = res.note ? res.note
+        : (enabled ? `Adapter "${name}" enabled and started — it will autostart with the router.`
+                   : `Adapter "${name}" disabled and stopped.`);
+      showStatus($('#adStatus'), true, msg);
+    } else showStatus($('#adStatus'), false, res.error||'toggle failed');
+  }catch(e){ showStatus($('#adStatus'), false, String(e)); }
+  if(cb) cb.disabled=false;
+  loadAdapters();
+}
+$('#refreshAdaptersBtn').addEventListener('click', refreshAdapters);
+$('#adapterInst').addEventListener('change', ()=>{ adapterPort=Number($('#adapterInst').value)||null; loadAdapters(); });
 
 /* -------------------------------- run --------------------------------- */
 let cfgData=null;
