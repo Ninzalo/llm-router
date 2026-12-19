@@ -35,7 +35,7 @@ import time
 
 import httpx
 
-from .config import AdapterSpec, RouterConfig
+from .config import AdapterSpec, RouterConfig, load_config
 
 logger = logging.getLogger("llm_router.adapter_manager")
 
@@ -366,6 +366,23 @@ class AdapterManager:
                         await self.start(name)
                 except Exception as e:
                     logger.error("reconcile: adapter '%s' error: %s", name, e)
+
+    def sync_adapters_from_disk(self) -> None:
+        """Pull the on-disk ``adapters:`` section into the in-memory config.
+
+        The dashboard toggle persists ``enabled`` to config.yaml and only then
+        calls /start|/stop, while ``status()`` reports ``enabled`` from this
+        snapshot — which otherwise refreshes solely when the config watcher
+        notices the file (debounced, observed up to ~20s). Without this sync
+        the dashboard card keeps showing the pre-toggle ``enabled`` flag for
+        seconds after a toggle, i.e. the switch appears not to flip.
+        """
+        if not self.cfg.source:
+            return
+        try:
+            self.cfg.adapters = load_config(self.cfg.source).adapters
+        except Exception as e:
+            logger.warning("adapter sync: config reload failed: %s", e)
 
     # ---------------------------------------------------------- reporting
     def status(self) -> dict:

@@ -411,7 +411,7 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         # the router never kills a process it did not start.
         await adapters.shutdown()
 
-    app = FastAPI(title="llm-router", version="1.21.3", lifespan=lifespan,
+    app = FastAPI(title="llm-router", version="1.21.4", lifespan=lifespan,
                   docs_url=None, openapi_url=None, redoc_url=None)
 
     def _authed(request: Request) -> bool:
@@ -604,6 +604,10 @@ def build_app(cfg: RouterConfig) -> FastAPI:
                 await adapters.start(name, host=host, port=port)
             except AdapterNotReady as e:
                 return JSONResponse({"error": str(e), "adapter": name}, status_code=503)
+        # the dashboard persisted `enabled` before calling us: refresh the
+        # in-memory snapshot so this response (and the next status poll)
+        # reports it without waiting for the config watcher's debounce
+        adapters.sync_adapters_from_disk()
         return adapters.status()
 
     @app.post("/admin/adapters/{name}/stop")
@@ -617,6 +621,7 @@ def build_app(cfg: RouterConfig) -> FastAPI:
             )
         async with adapters.lock:
             await adapters.stop(name)
+        adapters.sync_adapters_from_disk()
         return adapters.status()
 
     @app.get("/admin/adapters/{name}/mapping")

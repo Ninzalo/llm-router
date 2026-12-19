@@ -704,6 +704,35 @@ async def test_mapping_admin(tmp):
         free_port(ADAPTER_PORT)
 
 
+def test_sync_from_disk(tmp):
+    # The dashboard persists `enabled` to config.yaml BEFORE calling
+    # /start|/stop; the manager's in-memory snapshot must pick that up
+    # immediately (sync_adapters_from_disk), else status() reports the
+    # pre-toggle flag until the config watcher's debounce fires (~20s).
+    cfg_path = os.path.join(tmp, "sync_config.yaml")
+    write_cfg(cfg_path, base_cfg({"codex": {"enabled": True, "port": ADAPTER_PORT}}))
+    mgr = AdapterManager(load_config(cfg_path))
+    check(mgr.cfg.adapters["codex"].enabled is True, "sync: baseline enabled=true")
+    set_adapter_enabled(cfg_path, "codex", False)   # the dashboard's write
+    check(load_config(cfg_path).adapters["codex"].enabled is False,
+          "sync: on-disk flip visible to a fresh load")
+    mgr.sync_adapters_from_disk()
+    check(mgr.cfg.adapters["codex"].enabled is False,
+          "sync: in-memory snapshot follows the on-disk flip",
+          str(mgr.cfg.adapters["codex"].enabled))
+    st = mgr.status()
+    lst = st["adapters"] if isinstance(st, dict) and "adapters" in st else st
+    ent = next(a for a in lst if a.get("name") == "codex")
+    check(ent.get("enabled") is False,
+          "sync: status() reports the fresh enabled flag", str(ent))
+    # a corrupt config file must not blow up the sync or clobber the snapshot
+    with open(cfg_path, "w") as f:
+        f.write("adapters: [oops\n")
+    mgr.sync_adapters_from_disk()
+    check(mgr.cfg.adapters["codex"].enabled is False,
+          "sync: unreadable config keeps the previous snapshot")
+
+
 async def main():
     with tempfile.TemporaryDirectory(prefix="adapter_test_") as tmp:
         test_config_parse(tmp)
@@ -711,6 +740,7 @@ async def main():
         test_set_adapter_options(tmp)
         test_mapping(tmp)
         test_registry_status(tmp)
+        test_sync_from_disk(tmp)
         await test_lifecycle(tmp)
         await test_reconcile(tmp)
         await test_bind_override(tmp)
