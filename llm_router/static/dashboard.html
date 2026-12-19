@@ -137,8 +137,8 @@
     <button class="active" data-tab="overview">Overview</button>
     <button data-tab="run">Run Instance</button>
     <button data-tab="config">Config</button>
-    <button data-tab="logs">Logs</button>
     <button data-tab="adapters">Adapters</button>
+    <button data-tab="logs">Logs</button>
   </div>
 
   <!-- "No instances running" pop-up: sits directly below the page selector, full
@@ -689,6 +689,18 @@ function renderAdapter(a, port){
   else runBadge='<span class="badge stopped"><span class="dot"></span>stopped</span>';
   const owner = a.external ? 'external — another supervisor owns it; the router reports but never kills it'
                 : (a.managed ? 'router-managed' : 'not started by the router');
+  const mapHtml = a.name==='codex' ? (
+    '<div class="row" style="margin-top:10px; flex-wrap:wrap; gap:6px" data-adapter-map="'+esc(a.name)+'">'+
+      '<span class="hint" style="flex-basis:100%">Model mapping — each client-facing name masks the real model it points to</span>'+
+      '<div data-map-rows style="flex-basis:100%; display:flex; flex-direction:column; gap:6px"><em class="hint">loading…</em></div>'+
+      '<button class="btn ghost sm" data-map-add>Add mapping</button>'+
+      '<span class="hint">Default</span>'+
+      '<input type="text" data-map-default placeholder="gpt-6.3-astra" style="width:180px" spellcheck="false">'+
+      '<span class="spacer"></span>'+
+      '<button class="btn sm" data-map-save>Save mapping</button>'+
+      '<span class="hint" data-map-msg></span>'+
+    '</div>'
+  ) : '';
   const html = `<div class="row">
     <strong>${esc(a.name)}</strong>
     ${runBadge}
@@ -708,13 +720,81 @@ function renderAdapter(a, port){
     <button class="btn ghost sm" data-adapter-save="${esc(a.name)}">Save</button>
     <span class="spacer"></span>
     <span class="hint">Save persists it and restarts the adapter onto it</span>
-  </div>`;
+  </div>${mapHtml}`;
   div.innerHTML=html;
   const cb=div.querySelector('[data-adapter-toggle]');
   if(cb) cb.addEventListener('change',()=>toggleAdapter(a.name, port, cb.checked, cb));
   const saveBtn=div.querySelector('[data-adapter-save]');
   if(saveBtn) saveBtn.addEventListener('click',()=>saveAdapter(a.name, port, div));
+  if(a.name==='codex'){
+    const mapRoot=div.querySelector('[data-adapter-map]');
+    if(mapRoot){
+      mapRoot.querySelector('[data-map-add]').addEventListener('click',()=>addMappingRow(mapRoot,'',''));
+      mapRoot.querySelector('[data-map-save]').addEventListener('click',()=>saveMapping(a.name, port, mapRoot));
+      loadMapping(mapRoot, port);
+    }
+  }
   return div;
+}
+async function loadMapping(root, port){
+  const name=root.dataset.adapterMap;
+  const rowsEl=root.querySelector('[data-map-rows]');
+  const defEl=root.querySelector('[data-map-default]');
+  let d;
+  try{ d=await jget('/api/adapters/mapping?port='+port+'&name='+encodeURIComponent(name)); }
+  catch(e){ rowsEl.innerHTML='<em class="hint">Could not load mapping: '+esc(String(e))+'</em>'; return; }
+  if(d.error){ rowsEl.innerHTML='<em class="hint">Could not load mapping: '+esc(d.error)+'</em>'; return; }
+  const models=d.models||{};
+  rowsEl.innerHTML='';
+  const keys=Object.keys(models);
+  if(!keys.length) rowsEl.innerHTML='<em class="hint">No mappings — the adapter serves its default model for every request.</em>';
+  keys.forEach(k=>addMappingRow(root, k, models[k]));
+  if(defEl) defEl.value=d.default_model||'';
+}
+function addMappingRow(root, alias, value){
+  const rowsEl=root.querySelector('[data-map-rows]');
+  const ph=rowsEl.querySelector('em'); if(ph) ph.remove();
+  let upstream='', desc='';
+  if(typeof value==='string') upstream=value;
+  else if(value&&typeof value==='object'){ upstream=value.upstream||''; desc=value.description||''; }
+  const row=document.createElement('div'); row.className='row'; row.style.gap='6px'; row.dataset.mapRow='';
+  row.innerHTML='<input type="text" data-map-alias placeholder="alias (client sees)" style="width:170px" spellcheck="false">'+
+    '<span class="hint">→</span>'+
+    '<input type="text" data-map-upstream placeholder="real model (e.g. Qwen4-35B-A3B:Q4_XL)" style="width:230px" spellcheck="false">'+
+    '<button class="btn ghost sm" data-map-del title="Remove">✕</button>';
+  row.querySelector('[data-map-alias]').value=alias||'';
+  row.querySelector('[data-map-upstream]').value=upstream||'';
+  row.dataset.mapDesc=desc||'';
+  row.querySelector('[data-map-del]').addEventListener('click',()=>row.remove());
+  rowsEl.appendChild(row);
+}
+async function saveMapping(name, port, root){
+  const rowsEl=root.querySelector('[data-map-rows]');
+  const defEl=root.querySelector('[data-map-default]');
+  const msg=root.querySelector('[data-map-msg]');
+  const btn=root.querySelector('[data-map-save]');
+  const models={}; let err='';
+  rowsEl.querySelectorAll('[data-map-row]').forEach(row=>{
+    const alias=row.querySelector('[data-map-alias]').value.trim();
+    const upstream=row.querySelector('[data-map-upstream]').value.trim();
+    if(!alias&&!upstream) return;
+    if(!alias){ err='Every mapping needs an alias (the client-facing name).'; return; }
+    if(!upstream){ err='Mapping "'+alias+'" needs a real model.'; return; }
+    if(models[alias]!==undefined){ err='Duplicate alias "'+alias+'".'; return; }
+    const desc=row.dataset.mapDesc||'';
+    models[alias]= desc ? {upstream:upstream, description:desc} : upstream;
+  });
+  if(err){ msg.textContent=err; msg.style.color='var(--red, #e5534b)'; return; }
+  msg.style.color='';
+  const payload={port:port, name:name, models:models, default_model:(defEl?defEl.value.trim():'')||null};
+  btn.disabled=true; msg.textContent='Saving…';
+  try{
+    const r=await fetch('/api/adapters/mapping',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(j.error||('HTTP '+r.status));
+    msg.textContent='Mapping saved — adapter restarted onto it.';
+  }catch(e){ msg.textContent='Save failed: '+(e.message||e); msg.style.color='var(--red, #e5534b)'; }
+  finally{ btn.disabled=false; }
 }
 async function toggleAdapter(name, port, enabled, cb){
   if(cb) cb.disabled=true;

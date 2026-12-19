@@ -24,6 +24,8 @@ advanced users can wire in a custom adapter module.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import shlex
@@ -83,6 +85,18 @@ def _default_spec(name: str) -> AdapterSpec:
     )
 
 
+def _mapping_fp(spec: AdapterSpec):
+    """Stable fingerprint of a spec's model-mapping overrides, for launch-sig
+    comparison. ``None`` when the spec carries no ``models``/``default_model``
+    overrides. Equal mappings fingerprint equal, so the config watcher's
+    reconcile restarts an owned adapter when its mapping changes on disk."""
+    if spec.models is None and spec.default_model is None:
+        return None
+    blob = json.dumps({"models": spec.models, "default_model": spec.default_model},
+                      sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
 class AdapterManager:
     def __init__(self, cfg: RouterConfig):
         self.cfg = cfg
@@ -138,6 +152,48 @@ class AdapterManager:
             return p if os.path.isabs(p) else os.path.join(self.cfg.base_dir or ".", p)
         return _bundled_config_path(spec.name)
 
+    def _render_config(self, spec: AdapterSpec) -> str:
+        """Config-file path for THIS launch of *spec*.
+
+        With no model-mapping overrides this is just :meth:`_config_path` (the
+        spec's ``config`` or the bundled default). When the spec carries
+        ``models``/``default_model`` overrides (config.yaml ``adapters.<name>``),
+        the base JSON is loaded, the overrides applied, and the result written
+        to a managed file under ``<base_dir>/adapters/`` — the package's bundled
+        config is never modified. Falls back to the base path if the render
+        cannot be written.
+        """
+        base = self._config_path(spec)
+        if spec.models is None and spec.default_model is None:
+            return base
+        try:
+            with open(base, encoding="utf-8") as f:
+                doc = json.load(f)
+        except Exception as e:
+            logger.warning("adapter '%s': cannot read base config %s (%s); using it unchanged",
+                           spec.name, base, e)
+            return base
+        if not isinstance(doc, dict):
+            return base
+        if spec.models is not None:
+            doc["models"] = spec.models
+        if spec.default_model is not None:
+            doc["default_model"] = spec.default_model
+        out_dir = os.path.join(self.cfg.base_dir or ".", "adapters")
+        out = os.path.join(out_dir, f"{spec.name}_config.json")
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            tmp = out + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(doc, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            os.replace(tmp, out)
+            return out
+        except Exception as e:
+            logger.warning("adapter '%s': cannot write rendered config %s (%s); using base",
+                           spec.name, out, e)
+            return base
+
     # ---------------------------------------------------------- lifecycle
     async def start(self, name: str, *, host: str | None = None,
                     port: int | None = None, wait: bool = True) -> str:
@@ -159,6 +215,7 @@ class AdapterManager:
                 port=int(port) if port is not None else base.port,
                 listen=host if host is not None else base.listen,
                 config=base.config,
+                models=base.models, default_model=base.default_model,
             )
         if name in self.external:
             # Adopted as external: the router never spawns or moves it. If it
@@ -170,7 +227,7 @@ class AdapterManager:
             self.external.discard(name)
         alive = name in self.proc and self.proc[name].returncode is None
         if (alive and name in self.owned
-                and self._launch_sig.get(name) != (spec.port, spec.listen, spec.config)):
+                and self._launch_sig.get(name) != (spec.port, spec.listen, spec.config, _mapping_fp(spec))):
             logger.info("adapter '%s' bind address changed -> restarting onto %s:%d",
                         name, spec.listen, spec.port)
             await self.stop(name)
@@ -196,7 +253,7 @@ class AdapterManager:
         return name
 
     async def _spawn(self, name: str, spec: AdapterSpec) -> None:
-        cfg_path = self._config_path(spec)
+        cfg_path = self._render_config(spec)
         argv = [
             sys.executable, "-m", "llm_router.adapters." + name,
             "--config", cfg_path,
@@ -219,7 +276,7 @@ class AdapterManager:
         self.owned.add(name)
         self.external.discard(name)
         self.log_fds[name] = logf
-        self._launch_sig[name] = (spec.port, spec.listen, spec.config)
+        self._launch_sig[name] = (spec.port, spec.listen, spec.config, _mapping_fp(spec))
         logger.info("adapter '%s' spawned (pid %s), log %s", name, proc.pid, log_path)
 
     async def _wait_ready(self, name: str, spec: AdapterSpec) -> None:
@@ -293,7 +350,7 @@ class AdapterManager:
             for name, spec in list(self.available_specs().items()):
                 proc = self.proc.get(name)
                 running = proc is not None and proc.returncode is None
-                sig = (spec.port, spec.listen, spec.config)
+                sig = (spec.port, spec.listen, spec.config, _mapping_fp(spec))
                 try:
                     if spec.enabled and not running and name not in self.external:
                         await self.start(name)

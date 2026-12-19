@@ -15,6 +15,8 @@ env/
 logs/
 *.log
 *.log.*
+# rendered adapter configs (generated from config.yaml model-mapping overrides)
+/adapters/
 
 # --- local config (your real setup); the repo ships config.example.yaml ---
 config.yaml

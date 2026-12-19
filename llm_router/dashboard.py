@@ -1193,6 +1193,69 @@ def build_dashboard_app() -> FastAPI:
         return JSONResponse({"error": body.get("error") or f"router returned {r.status_code}",
                              "port": port, "name": name}, r.status_code)
 
+    @app.get("/api/adapters/mapping")
+    def api_adapters_mapping(port: int, name: str):
+        """The model-mapping in effect for an adapter on a running instance
+        (proxies the instance's ``/admin/adapters/{name}/mapping``)."""
+        inst = next((i for i in _running_instances() if i["port"] == port), None)
+        if inst is None:
+            return JSONResponse({"error": f"no running instance found on port {port}",
+                                 "port": port}, status_code=404)
+        url = (f"http://{inst['host']}:{port}"
+               f"/admin/adapters/{quote(name, safe='')}/mapping")
+        try:
+            r = httpx.get(url, timeout=30.0)
+        except Exception as e:
+            return JSONResponse({"error": f"instance on :{port} unreachable: {e}",
+                                 "port": port, "name": name}, status_code=502)
+        try:
+            body = r.json()
+        except Exception:
+            body = {}
+        if r.status_code == 200:
+            return JSONResponse(body)
+        return JSONResponse({"error": body.get("error") or f"router returned {r.status_code}",
+                             "port": port, "name": name}, r.status_code)
+
+    @app.post("/api/adapters/mapping")
+    def api_adapters_mapping_set(req: dict):
+        """Set an adapter's model-mapping on a running instance (proxies the
+        instance's ``/admin/adapters/{name}/mapping``; the instance persists to
+        config.yaml, live-reloads, and restarts the adapter onto the mapping)."""
+        if not isinstance(req, dict):
+            return JSONResponse({"error": "json body required"}, status_code=400)
+        port = req.get("port")
+        name = req.get("name")
+        models = req.get("models")
+        default_model = req.get("default_model")
+        if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
+            return JSONResponse({"error": "port (int) required"}, status_code=400)
+        if not isinstance(name, str) or not name:
+            return JSONResponse({"error": "name (str) required"}, status_code=400)
+        if models is not None and not isinstance(models, dict):
+            return JSONResponse({"error": "models must be a mapping"}, status_code=400)
+        inst = next((i for i in _running_instances() if i["port"] == port), None)
+        if inst is None:
+            return JSONResponse({"error": f"no running instance found on port {port}",
+                                 "port": port}, status_code=404)
+        url = (f"http://{inst['host']}:{port}"
+               f"/admin/adapters/{quote(name, safe='')}/mapping")
+        payload = {"models": models, "default_model": default_model}
+        try:
+            r = httpx.post(url, json=payload, timeout=120.0)
+        except Exception as e:
+            return JSONResponse({"error": f"instance on :{port} unreachable: {e}",
+                                 "port": port, "name": name}, status_code=502)
+        try:
+            body = r.json()
+        except Exception:
+            body = {}
+        if r.status_code == 200:
+            return JSONResponse({"ok": True, "port": port, "name": name,
+                                 "adapters": body.get("adapters", [])})
+        return JSONResponse({"error": body.get("error") or f"router returned {r.status_code}",
+                             "port": port, "name": name}, r.status_code)
+
     @app.get("/api/logs")
     async def api_logs():
         def _list():

@@ -29,6 +29,7 @@ launchd codex adapter (:8790), or the splash/llama servers (:8080/:8081).
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
 import subprocess
@@ -496,6 +497,57 @@ async def test_bind_override(tmp):
         free_port(NEW_PORT)
 
 
+def test_mapping(tmp):
+    """Model-mapping overrides: set_adapter_options persists models/default_model,
+    load_config parses them, and AdapterManager._render_config merges the override
+    into the bundled config and writes a MANAGED file (the bundled config is never
+    modified; with no overrides the render is the bundled path itself)."""
+    # --- set_adapter_options persists the mapping; load_config parses it ---
+    p = os.path.join(tmp, "map_opts.yaml")
+    write_cfg(p, base_cfg({"codex": {"enabled": True, "port": ADAPTER_PORT,
+                                     "listen": "127.0.0.1"}}))
+    models = {"gpt-6.3-astra": {"upstream": "Qwen4-35B-A3B:Q4_XL",
+                                "description": "Flagship"}}
+    res = set_adapter_options(p, "codex", models=models, default_model="gpt-6.3-astra")
+    check(res.get("ok") is True, "mapping: set_adapter_options(models) -> ok", str(res))
+    a = load_config(p).adapters.get("codex")
+    check(a is not None and a.models == models, "mapping: models parsed from config",
+          str(a and a.models))
+    check(a is not None and a.default_model == "gpt-6.3-astra",
+          "mapping: default_model parsed from config", str(a and a.default_model))
+
+    # --- a non-mapping models value is rejected (original left intact) ---
+    res = set_adapter_options(p, "codex", models="not-a-dict")
+    check(res.get("ok") is False, "mapping: non-mapping models rejected", str(res))
+    a = load_config(p).adapters.get("codex")
+    check(a is not None and a.models == models,
+          "mapping: rejected write left the config intact", str(a and a.models))
+
+    # --- _render_config merges the override into a managed file ---
+    cfg = make_cfg(tmp)
+    spec = cfg.adapters["codex"]
+    spec.models = models
+    spec.default_model = "gpt-6.3-astra"
+    am = AdapterManager(cfg)
+    out = am._render_config(spec)
+    check(out == os.path.join(tmp, "adapters", "codex_config.json"),
+          "mapping: rendered to the managed path", str(out))
+    check(out != _bundled_config_path("codex"),
+          "mapping: render never targets the bundled config")
+    check(os.path.exists(out), "mapping: rendered file exists")
+    with open(out) as f:
+        rj = json.load(f)
+    check(rj.get("models") == models, "mapping: rendered models = the override",
+          str(rj.get("models")))
+    check(rj.get("default_model") == "gpt-6.3-astra",
+          "mapping: rendered default_model = the override", str(rj.get("default_model")))
+    check("upstream" in rj, "mapping: render keeps the base config's other keys")
+
+    # --- no overrides -> the render is the bundled path (no managed file) ---
+    check(am._render_config(AdapterSpec(name="codex")) == _bundled_config_path("codex"),
+          "mapping: no overrides -> bundled (base) path")
+
+
 # ------------------------------------------------- router-admin integration
 async def test_router_admin(tmp):
     free_port(ADAPTER_PORT)
@@ -560,16 +612,110 @@ async def test_router_admin(tmp):
         free_port(ADAPTER_PORT)
 
 
+async def test_mapping_admin(tmp):
+    """GET/POST /admin/adapters/{name}/mapping end-to-end: GET returns the
+    effective mapping; POST persists an override to config.yaml, live-reloads,
+    and restarts the adapter onto it (the rendered managed config + a follow-up
+    GET reflect it; the process is restarted onto the new mapping)."""
+    free_port(ADAPTER_PORT)
+    cfg_path = os.path.join(tmp, "map_router_cfg.yaml")
+    d = base_cfg({"codex": {"enabled": True, "port": ADAPTER_PORT, "listen": "127.0.0.1"}})
+    d["router"]["port"] = ROUTER_ADMIN_PORT
+    d["router"]["preload"] = False        # no model startup — adapters only
+    d["router"]["log_dir"] = tmp
+    write_cfg(cfg_path, d)
+
+    rlog = open(os.path.join(tmp, "map_router.log"), "ab")
+    router = subprocess.Popen(
+        [PY, "-m", "llm_router", "serve", "--config", cfg_path, "--port", str(ROUTER_ADMIN_PORT)],
+        stdout=rlog, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        start_new_session=True, cwd=ROOT)
+    base = f"http://127.0.0.1:{ROUTER_ADMIN_PORT}"
+
+    def codex_of_admin():
+        st = httpx.get(base + "/admin/adapters", timeout=5).json()
+        return next((a for a in st.get("adapters", []) if a["name"] == "codex"), {})
+
+    try:
+        check(wait_health(ROUTER_ADMIN_PORT, tries=80), "mapping-admin: test router came up")
+        check(wait_health(ADAPTER_PORT, tries=40), "mapping-admin: adapter autostarted")
+
+        # GET mapping -> the bundled config's models + default_model
+        r = httpx.get(base + "/admin/adapters/codex/mapping", timeout=10)
+        check(r.status_code == 200, "mapping-admin: GET mapping -> 200", str(r.status_code))
+        m = r.json()
+        check(m.get("ok") is True, "mapping-admin: GET mapping ok", str(m))
+        check(isinstance(m.get("models"), dict) and bool(m["models"]),
+              "mapping-admin: GET mapping returns the bundled models", str(m))
+        check(bool(m.get("default_model")),
+              "mapping-admin: GET mapping returns default_model", str(m))
+
+        old_pid = codex_of_admin().get("pid")
+
+        # POST a new mapping -> persisted + adapter restarted onto it
+        new_models = {"gpt-test-alias": {"upstream": "Qwen4-35B-A3B:Q4_XL",
+                                         "description": "test mask"}}
+        r = httpx.post(base + "/admin/adapters/codex/mapping",
+                       json={"models": new_models, "default_model": "gpt-test-alias"},
+                       timeout=60)
+        check(r.status_code == 200, "mapping-admin: POST mapping -> 200", str(r.status_code))
+
+        # persisted to config.yaml
+        a2 = load_config(cfg_path).adapters.get("codex")
+        check(a2 is not None and a2.models == new_models,
+              "mapping-admin: POST persisted models to config.yaml", str(a2 and a2.models))
+        check(a2 is not None and a2.default_model == "gpt-test-alias",
+              "mapping-admin: POST persisted default_model", str(a2 and a2.default_model))
+
+        # GET mapping now reflects the override
+        m = httpx.get(base + "/admin/adapters/codex/mapping", timeout=10).json()
+        check(m.get("models") == new_models,
+              "mapping-admin: GET mapping reflects the override", str(m))
+        check(m.get("default_model") == "gpt-test-alias",
+              "mapping-admin: GET mapping default reflects the override", str(m))
+
+        # the rendered managed config exists + carries the mapping
+        rendered = os.path.join(tmp, "adapters", "codex_config.json")
+        check(os.path.exists(rendered),
+              "mapping-admin: rendered config written on restart", rendered)
+        if os.path.exists(rendered):
+            with open(rendered) as f:
+                rj = json.load(f)
+            check(rj.get("models") == new_models,
+                  "mapping-admin: rendered config carries the mapping", str(rj.get("models")))
+
+        # adapter restarted onto the new mapping and is healthy
+        check(wait_health(ADAPTER_PORT, tries=40),
+              "mapping-admin: adapter healthy after mapping change")
+        new_pid = codex_of_admin().get("pid")
+        check(new_pid is not None and new_pid != old_pid,
+              "mapping-admin: adapter process restarted (new pid)",
+              f"{old_pid} -> {new_pid}")
+
+        # unknown adapter -> 400 (GET and POST)
+        check(httpx.get(base + "/admin/adapters/nope/mapping", timeout=10).status_code == 400,
+              "mapping-admin: unknown adapter GET -> 400")
+        check(httpx.post(base + "/admin/adapters/nope/mapping", json={"models": {}},
+                         timeout=10).status_code == 400,
+              "mapping-admin: unknown adapter POST -> 400")
+    finally:
+        kill_tree(router)
+        rlog.close()
+        free_port(ADAPTER_PORT)
+
+
 async def main():
     with tempfile.TemporaryDirectory(prefix="adapter_test_") as tmp:
         test_config_parse(tmp)
         test_set_adapter_enabled(tmp)
         test_set_adapter_options(tmp)
+        test_mapping(tmp)
         test_registry_status(tmp)
         await test_lifecycle(tmp)
         await test_reconcile(tmp)
         await test_bind_override(tmp)
         await test_router_admin(tmp)
+        await test_mapping_admin(tmp)
     print(f"\n=== {PASSED} passed, {FAILED} failed ===")
     sys.exit(1 if FAILED else 0)
 

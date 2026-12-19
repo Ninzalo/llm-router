@@ -77,3 +77,12 @@ dashboard:                   # defaults for `llm-router dashboard` (also editabl
 #     port: 8790              # the port the adapter listens on
 #     listen: 0.0.0.0         # bind address (use 127.0.0.1 to keep it local-only)
 #     # config: codex.json    # adapter config file; omitted = the bundled default
+#     # Model masking — map the client-facing aliases the adapter serves onto the
+#     # real upstream models that mask behind them. default_model is served when a
+#     # client asks for an unknown name. Also editable in the dashboard's Adapters tab.
+#     default_model: gpt-6.3-astra
+#     models:
+#       gpt-6.3-astra: Qwen4-35B-A3B:Q4_XL    # a bare string is just the upstream model
+#       gpt-5.6-sol:                          # …or a mapping carrying a description
+#         upstream: Qwen3.8-27B:UD-Q4_K_XL
+#         description: 256K ctx

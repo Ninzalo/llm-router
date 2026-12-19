@@ -66,6 +66,14 @@ function makeData(running) {
           state: null, pid: null, log_path: "/tmp/logs/adapter-codex.log" }
       ]
     },
+    mapping: {
+      ok: true, name: "codex",
+      models: {
+        "gpt-6.3-astra": { upstream: "Qwen4-35B-A3B:Q4_XL", description: "Flagship" },
+        "gpt-5.5": "Qwen3.8-27B:UD-Q4_K_M"
+      },
+      default_model: "gpt-6.3-astra"
+    },
     calls: []   // records (url, method, body) for action assertions
   };
 }
@@ -106,7 +114,9 @@ function buildDom(data) {
         else if (url === "/api/run-instance") out = { ok: true, port: 18591, launch_pid: 99 };
         else if (url === "/api/rates/clear") out = { ok: true, cleared: 2 };
         else if (String(url).startsWith("/api/adapters?")) out = data.adapters;
+        else if (String(url).startsWith("/api/adapters/mapping?")) out = data.mapping;
         else if (method === "POST" && url === "/api/adapters/toggle") out = { ok: true, name: (body || {}).name, enabled: (body || {}).enabled };
+        else if (method === "POST" && url === "/api/adapters/mapping") out = { ok: true, name: (body || {}).name, adapters: [] };
         else out = { ok: true };
         return { ok: true, status: 200, json: async () => out, text: async () => JSON.stringify(out) };
       };
@@ -755,6 +765,39 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         (dAd.querySelector('#adapters [data-adapter-target="codex"]') || {}).value === "8790");
   check("adapters: bind Save button rendered",
         !!dAd.querySelector('#adapters [data-adapter-save="codex"]'));
+  // model-mapping editor (codex): rows render from the effective mapping
+  const mapRoot = dAd.querySelector('#adapters [data-adapter-map="codex"]');
+  check("adapters: mapping editor rendered for codex", !!mapRoot);
+  check("adapters: mapping rows rendered (object + string values)",
+        !!mapRoot && mapRoot.querySelectorAll("[data-map-row]").length === 2);
+  const mapAlias0 = mapRoot && mapRoot.querySelector("[data-map-row] [data-map-alias]");
+  check("adapters: first mapping alias rendered", !!mapAlias0 && mapAlias0.value === "gpt-6.3-astra");
+  const mapUp0 = mapRoot && mapRoot.querySelector("[data-map-row] [data-map-upstream]");
+  check("adapters: first mapping upstream rendered", !!mapUp0 && mapUp0.value === "Qwen4-35B-A3B:Q4_XL");
+  check("adapters: mapping default input populated",
+        !!mapRoot && mapRoot.querySelector("[data-map-default]").value === "gpt-6.3-astra");
+  // Add mapping -> a new empty row appears
+  mapRoot.querySelector("[data-map-add]").click();
+  await sleep(50);
+  check("adapters: Add mapping appends a row",
+        mapRoot.querySelectorAll("[data-map-row]").length === 3);
+  // edit the new row + Save -> POST /api/adapters/mapping carries models + default
+  const mapRows = mapRoot.querySelectorAll("[data-map-row]");
+  const mapNew = mapRows[mapRows.length - 1];
+  mapNew.querySelector("[data-map-alias]").value = "gpt-new";
+  mapNew.querySelector("[data-map-upstream]").value = "SomeModel:Q4";
+  mapRoot.querySelector("[data-map-save]").click();
+  await sleep(150);
+  const mapCall = AD.calls.find(c => c.url === "/api/adapters/mapping" && c.method === "POST");
+  check("adapters: Save mapping -> POST /api/adapters/mapping {port, name}",
+        !!mapCall && mapCall.body && mapCall.body.port === 18590 && mapCall.body.name === "codex");
+  check("adapters: Save mapping body carries edited models (new string + preserved description) + default",
+        !!mapCall && mapCall.body.models
+        && mapCall.body.models["gpt-new"] === "SomeModel:Q4"
+        && mapCall.body.models["gpt-6.3-astra"]
+        && mapCall.body.models["gpt-6.3-astra"].upstream === "Qwen4-35B-A3B:Q4_XL"
+        && mapCall.body.models["gpt-6.3-astra"].description === "Flagship"
+        && mapCall.body.default_model === "gpt-6.3-astra");
   // change the bind address + Save -> POST carries host + target_port
   dAd.querySelector('#adapters [data-adapter-host="codex"]').value = "127.0.0.1";
   dAd.querySelector('#adapters [data-adapter-target="codex"]').value = "9100";

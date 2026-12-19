@@ -135,6 +135,8 @@ class AdapterSpec:
     port: int = 8790
     listen: str = "0.0.0.0"
     config: Optional[str] = None   # adapter JSON config path; None = bundled default
+    models: Optional[dict] = None          # model-mapping overrides: alias -> upstream (str) or {upstream, description}
+    default_model: Optional[str] = None    # model-mapping override: alias served when a client asks for an unknown model
 
 
 @dataclass
@@ -266,12 +268,19 @@ def load_config(path: str) -> RouterConfig:
             raise ValueError(f"adapters.{aname}.port must be an integer (got {a.get('port')!r})")
         if aport <= 0:
             raise ValueError(f"adapters.{aname}.port must be a positive integer")
+        models_raw = a.get("models")
+        if models_raw is not None and not isinstance(models_raw, dict):
+            raise ValueError(
+                f"adapters.{aname}.models must be a mapping of alias -> upstream model"
+            )
         adapters[str(aname)] = AdapterSpec(
             name=str(aname),
             enabled=bool(a.get("enabled", False)),
             port=aport,
             listen=str(a.get("listen", "0.0.0.0")),
             config=(str(a["config"]) if a.get("config") else None),
+            models=(dict(models_raw) if isinstance(models_raw, dict) else None),
+            default_model=(str(a["default_model"]) if a.get("default_model") else None),
         )
 
     cfg = RouterConfig(
@@ -312,9 +321,9 @@ def load_config(path: str) -> RouterConfig:
 
 
 def set_adapter_options(path: str, name: str, *, enabled=None, port=None,
-                        listen=None) -> dict:
-    """Set ``adapters.<name>.{enabled,port,listen}`` in the config file at
-    *path*, atomically.
+                        listen=None, models=None, default_model=None) -> dict:
+    """Set ``adapters.<name>.{enabled,port,listen,models,default_model}`` in the
+    config file at *path*, atomically.
 
     A read-modify-write of the given keys only: everything else in the
     document (router, models, dashboard, other adapters, and any other keys
@@ -331,8 +340,14 @@ def set_adapter_options(path: str, name: str, *, enabled=None, port=None,
     """
     if not os.path.exists(path):
         return {"ok": False, "error": f"no config file at {path}"}
-    if enabled is None and port is None and listen is None:
-        return {"ok": False, "error": "nothing to set (pass enabled, port, and/or listen)"}
+    if (enabled is None and port is None and listen is None
+            and models is None and default_model is None):
+        return {"ok": False,
+                "error": "nothing to set (pass enabled, port, listen, models, and/or default_model)"}
+    if models is not None and not isinstance(models, dict):
+        return {"ok": False, "error": "models must be a mapping of alias -> upstream model"}
+    if default_model is not None:
+        default_model = str(default_model)
     if port is not None:
         try:
             port = int(port)
@@ -362,6 +377,10 @@ def set_adapter_options(path: str, name: str, *, enabled=None, port=None,
         spec["port"] = port
     if listen is not None:
         spec["listen"] = listen
+    if models is not None:
+        spec["models"] = models
+    if default_model is not None:
+        spec["default_model"] = default_model
     adapters[name] = spec
     existing["adapters"] = adapters
     text = yaml.safe_dump(existing, sort_keys=False, allow_unicode=True)

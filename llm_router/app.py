@@ -31,7 +31,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from .config import MIN_CONTEXT_LEN, RouterConfig
+from .config import MIN_CONTEXT_LEN, RouterConfig, set_adapter_options
 from .manager import ModelManager, ModelNotReady
 from .adapter_manager import AdapterManager, AdapterNotReady
 
@@ -411,7 +411,7 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         # the router never kills a process it did not start.
         await adapters.shutdown()
 
-    app = FastAPI(title="llm-router", version="1.20.0", lifespan=lifespan,
+    app = FastAPI(title="llm-router", version="1.21.0", lifespan=lifespan,
                   docs_url=None, openapi_url=None, redoc_url=None)
 
     def _authed(request: Request) -> bool:
@@ -617,6 +617,87 @@ def build_app(cfg: RouterConfig) -> FastAPI:
             )
         async with adapters.lock:
             await adapters.stop(name)
+        return adapters.status()
+
+    @app.get("/admin/adapters/{name}/mapping")
+    async def admin_adapter_mapping(name: str, request: Request):
+        """The model-mapping in effect for an adapter: the bundled/base config's
+        ``models`` + ``default_model``, overlaid with the spec's config.yaml
+        overrides (``adapters.<name>.models`` / ``.default_model``). Read-only —
+        the dashboard's mapping editor loads through here."""
+        adapters = _adapters(request)
+        specs = adapters.available_specs()
+        if name not in specs:
+            return JSONResponse(
+                {"error": f"unknown adapter '{name}'",
+                 "available": list(specs)},
+                status_code=400,
+            )
+        spec = specs[name]
+        models, default_model = {}, None
+        try:
+            with open(adapters._config_path(spec), encoding="utf-8") as f:
+                doc = json.load(f)
+            if isinstance(doc, dict):
+                models = doc.get("models") or {}
+                default_model = doc.get("default_model")
+        except Exception:
+            pass  # base config unreadable -> fall back to the spec overrides below
+        if spec.models is not None:
+            models = spec.models
+        if spec.default_model is not None:
+            default_model = spec.default_model
+        return {"ok": True, "name": name, "models": models,
+                "default_model": default_model}
+
+    @app.post("/admin/adapters/{name}/mapping")
+    async def admin_adapter_mapping_set(name: str, request: Request):
+        """Set an adapter's model-mapping (``models`` + ``default_model``).
+
+        Persists to config.yaml (``adapters.<name>``), then live-reloads the
+        config in place and reconciles, so an owned running adapter is restarted
+        onto the new mapping immediately (no wait for the watcher tick). The
+        bundled config is never modified — the override is rendered into a
+        managed file at spawn. Each ``models`` entry maps a client-facing alias
+        to the real upstream model that masks behind it."""
+        adapters = _adapters(request)
+        mgr = _mgr(request)
+        specs = adapters.available_specs()
+        if name not in specs:
+            return JSONResponse(
+                {"error": f"unknown adapter '{name}'",
+                 "available": list(specs)},
+                status_code=400,
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "json body required"}, status_code=400)
+        models = body.get("models")
+        default_model = body.get("default_model")
+        if models is not None and not isinstance(models, dict):
+            return JSONResponse(
+                {"error": "models must be a mapping of alias -> upstream model"},
+                status_code=400,
+            )
+        if default_model is not None and not isinstance(default_model, str):
+            return JSONResponse({"error": "default_model must be a string"},
+                                status_code=400)
+        wres = set_adapter_options(cfg.source, name, models=models,
+                                   default_model=default_model)
+        if not wres.get("ok"):
+            return JSONResponse({"error": wres.get("error"), "adapter": name},
+                                status_code=500)
+        # Apply immediately: reload the config in place (the adapters manager
+        # shares this cfg object), then reconcile so an owned running adapter is
+        # restarted onto the new mapping. reconcile() takes the lock itself.
+        try:
+            await mgr.reload_from_file()
+        except Exception as e:
+            logger.warning("adapter '%s' mapping save: live-reload failed: %s", name, e)
+        await adapters.reconcile()
         return adapters.status()
 
     # ------------------------------------------------------- transparent proxy
