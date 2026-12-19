@@ -821,6 +821,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   adRow2.checked = true;
   adRow2.dispatchEvent(new wAd.Event("change"));
   await sleep(200);
+  check("adapters: toggle is greyed out and unclickable while starting",
+        dAd.querySelector('#adapters [data-adapter-toggle="codex"]').disabled === true);
   check("adapters: toggle -> POST /api/adapters/toggle {port:18590, name:'codex', enabled:true}",
         AD.calls.some(c => c.url === "/api/adapters/toggle" && c.method === "POST"
           && c.body && c.body.port === 18590 && c.body.name === "codex" && c.body.enabled === true));
@@ -833,6 +835,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("adapters: settle polling refreshes the card to running without a page reload",
         /running/.test(adText3) && /4242/.test(adText3));
   check("adapters: settle re-render keeps the toggle checked", !!adRow3 && adRow3.checked === true);
+  check("adapters: toggle re-enabled once the state settles", !!adRow3 && adRow3.disabled === false);
   domAd.window.close();
 
   console.log(`\nRESULT: ${passes} passed, ${failures} failed`);

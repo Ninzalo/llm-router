@@ -93,6 +93,7 @@
   input[type=checkbox]{-webkit-appearance:none;appearance:none;width:42px;height:24px;border-radius:12px;flex:none;background:#ff453a;position:relative;cursor:pointer;border:none;padding:0;margin:0;vertical-align:middle;transition:background .18s ease;outline:none}
   input[type=checkbox]::before{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.35);transition:transform .18s ease}
   input[type=checkbox]:checked{background:#34c759}
+  input[type=checkbox]:disabled{opacity:.45;cursor:not-allowed;filter:grayscale(.4)}
   input[type=checkbox]:checked::before{transform:translateX(18px)}
   input[type=checkbox]:focus-visible{box-shadow:0 0 0 3px rgba(52,199,89,.45)}
   .fgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px}
@@ -666,6 +667,7 @@ async function refreshAdapters(){
   sel.value=String(adapterPort);
   await loadAdapters();
 }
+let lastAdapters=[];
 async function loadAdapters(){
   const port=adapterPort; if(!port) return false;
   let d;
@@ -673,6 +675,7 @@ async function loadAdapters(){
   catch(e){ $('#adapters').innerHTML='<div class="empty">Could not load adapters: '+esc(String(e))+'</div>'; return false; }
   if(d.error){ $('#adapters').innerHTML='<div class="empty">'+esc(d.error)+'</div>'; showStatus($('#adStatus'),false,d.error); return false; }
   const list=d.adapters||[];
+  lastAdapters=list;
   const wrap=$('#adapters'); wrap.innerHTML='';
   if(!list.length){ wrap.innerHTML='<div class="empty">No adapters available.</div>'; showStatus($('#adStatus'),true,''); return true; }
   list.forEach(a=>wrap.appendChild(renderAdapter(a, port)));
@@ -681,13 +684,22 @@ async function loadAdapters(){
 }
 // After a mutating action the router restarts the adapter ASYNCHRONOUSLY, so a
 // single re-render races that restart and leaves the stale card up until a
-// manual page refresh. Poll until no adapter is in a transient state (capped
-// so the UI can never hang on a flaky instance).
-async function settleAdapters(tries=15){
+// manual page refresh. Poll until the list settles AND (when an intent is
+// given) the adapter's running flag matches it — the state field alone can
+// lag the spawn window. Capped so the UI can never hang on a flaky instance.
+async function settleAdapters(expect=null, tries=15){
+  const intentMet=()=>!expect||expect.every(([name,en])=>{
+    const a=lastAdapters.find(x=>x.name===name);
+    return !!a && a.running===!!en;
+  });
   for(let i=0;i<tries;i++){
-    if(await loadAdapters()) return;
+    if(await loadAdapters() && intentMet()) return;
     await new Promise(r=>setTimeout(r,800));
   }
+  // cap reached without settling: stop polling and unlock the switches so the
+  // UI is never left with dead controls
+  await loadAdapters();
+  document.querySelectorAll('#adapters [data-adapter-toggle]').forEach(c=>{ c.disabled=false; });
 }
 function renderAdapter(a, port){
   const div=document.createElement('div'); div.className='card'; div.style.background='var(--bg)'; div.style.marginBottom='10px';
@@ -734,7 +746,12 @@ function renderAdapter(a, port){
   </div>${mapHtml}`;
   div.innerHTML=html;
   const cb=div.querySelector('[data-adapter-toggle]');
-  if(cb) cb.addEventListener('change',()=>toggleAdapter(a.name, port, cb.checked, cb));
+  if(cb){
+    // lock the switch while the adapter is mid start/stop so it can't be
+    // re-flipped (or read as actionable) until the state settles
+    if(a.state==='starting'||a.state==='stopping'){ cb.disabled=true; cb.title='adapter is '+a.state+'…'; }
+    cb.addEventListener('change',()=>toggleAdapter(a.name, port, cb.checked, cb));
+  }
   const saveBtn=div.querySelector('[data-adapter-save]');
   if(saveBtn) saveBtn.addEventListener('click',()=>saveAdapter(a.name, port, div));
   if(a.name==='codex'){
@@ -820,8 +837,9 @@ async function toggleAdapter(name, port, enabled, cb){
       showStatus($('#adStatus'), true, msg);
     } else showStatus($('#adStatus'), false, res.error||'toggle failed');
   }catch(e){ showStatus($('#adStatus'), false, String(e)); }
-  if(cb) cb.disabled=false;
-  settleAdapters();
+  // stays disabled: settleAdapters() re-renders the card with the switch
+  // re-enabled once the adapter state settles (or the poll cap escapes it)
+  settleAdapters([[name, enabled]]);
 }
 async function saveAdapter(name, port, div){
   const hostEl=div.querySelector(`[data-adapter-host="${name}"]`);
