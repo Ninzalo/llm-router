@@ -856,6 +856,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const adText4 = dAd.querySelector("#adapters").textContent;
   check("adapters: disable settle flips the switch off and the badge to stopped without a reload",
         !!adRow5 && adRow5.checked === false && /stopped/.test(adText4));
+  // an empty success message must not render an empty coloured bar
+  const adStatus = dAd.querySelector("#adStatus");
+  check("adapters: empty status line stays hidden (no empty green bar)",
+        !!adStatus && adStatus.className === "status" && adStatus.textContent === "");
   domAd.window.close();
 
   console.log(`\nRESULT: ${passes} passed, ${failures} failed`);

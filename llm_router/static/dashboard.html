@@ -407,7 +407,12 @@ function parseCtx(s){
 function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 async function jget(u){ const r=await fetch(u); if(!r.ok) throw new Error(u+' -> '+r.status); return r.json(); }
 async function jsend(u, body, method){ const r=await fetch(u,{method:method||'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); return r.json(); }
-function showStatus(el, ok, msg){ el.className='status '+(ok?'ok':'err'); el.textContent=msg; }
+function showStatus(el, ok, msg){
+  // an empty message must not leave an empty coloured bar behind: .ok/.err
+  // add background + padding, so reset to the hidden base class instead
+  if(!String(msg==null?'':msg).trim()){ el.className='status'; el.textContent=''; return; }
+  el.className='status '+(ok?'ok':'err'); el.textContent=msg;
+}
 
 /* ------------------------------ overview ------------------------------ */
 function metricBlock(r, port){
