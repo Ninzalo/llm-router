@@ -690,7 +690,12 @@ async function loadAdapters(){
 async function settleAdapters(expect=null, tries=15){
   const intentMet=()=>!expect||expect.every(([name,en])=>{
     const a=lastAdapters.find(x=>x.name===name);
-    return !!a && a.running===!!en;
+    if(!a) return false;
+    // compare the FULL desired state: the router persists `enabled` only
+    // after the start/stop call returns, so a running-only check can settle
+    // on the stale enabled flag and leave the switch showing the old state
+    return en ? (a.enabled===true && a.running===true)
+              : (a.enabled===false && a.running===false);
   });
   for(let i=0;i<tries;i++){
     if(await loadAdapters() && intentMet()) return;
