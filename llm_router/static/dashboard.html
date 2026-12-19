@@ -667,16 +667,27 @@ async function refreshAdapters(){
   await loadAdapters();
 }
 async function loadAdapters(){
-  const port=adapterPort; if(!port) return;
+  const port=adapterPort; if(!port) return false;
   let d;
   try{ d=await jget('/api/adapters?port='+port); }
-  catch(e){ $('#adapters').innerHTML='<div class="empty">Could not load adapters: '+esc(String(e))+'</div>'; return; }
-  if(d.error){ $('#adapters').innerHTML='<div class="empty">'+esc(d.error)+'</div>'; showStatus($('#adStatus'),false,d.error); return; }
+  catch(e){ $('#adapters').innerHTML='<div class="empty">Could not load adapters: '+esc(String(e))+'</div>'; return false; }
+  if(d.error){ $('#adapters').innerHTML='<div class="empty">'+esc(d.error)+'</div>'; showStatus($('#adStatus'),false,d.error); return false; }
   const list=d.adapters||[];
   const wrap=$('#adapters'); wrap.innerHTML='';
-  if(!list.length){ wrap.innerHTML='<div class="empty">No adapters available.</div>'; showStatus($('#adStatus'),true,''); return; }
+  if(!list.length){ wrap.innerHTML='<div class="empty">No adapters available.</div>'; showStatus($('#adStatus'),true,''); return true; }
   list.forEach(a=>wrap.appendChild(renderAdapter(a, port)));
   showStatus($('#adStatus'), true, '');
+  return list.every(a=>a.state!=='starting'&&a.state!=='stopping');
+}
+// After a mutating action the router restarts the adapter ASYNCHRONOUSLY, so a
+// single re-render races that restart and leaves the stale card up until a
+// manual page refresh. Poll until no adapter is in a transient state (capped
+// so the UI can never hang on a flaky instance).
+async function settleAdapters(tries=15){
+  for(let i=0;i<tries;i++){
+    if(await loadAdapters()) return;
+    await new Promise(r=>setTimeout(r,800));
+  }
 }
 function renderAdapter(a, port){
   const div=document.createElement('div'); div.className='card'; div.style.background='var(--bg)'; div.style.marginBottom='10px';
@@ -793,6 +804,7 @@ async function saveMapping(name, port, root){
     const j=await r.json().catch(()=>({}));
     if(!r.ok) throw new Error(j.error||('HTTP '+r.status));
     msg.textContent='Mapping saved — adapter restarted onto it.';
+    settleAdapters();
   }catch(e){ msg.textContent='Save failed: '+(e.message||e); msg.style.color='var(--red, #e5534b)'; }
   finally{ btn.disabled=false; }
 }
@@ -809,7 +821,7 @@ async function toggleAdapter(name, port, enabled, cb){
     } else showStatus($('#adStatus'), false, res.error||'toggle failed');
   }catch(e){ showStatus($('#adStatus'), false, String(e)); }
   if(cb) cb.disabled=false;
-  loadAdapters();
+  settleAdapters();
 }
 async function saveAdapter(name, port, div){
   const hostEl=div.querySelector(`[data-adapter-host="${name}"]`);
@@ -831,7 +843,7 @@ async function saveAdapter(name, port, div){
     } else showStatus($('#adStatus'), false, res.error||'save failed');
   }catch(e){ showStatus($('#adStatus'), false, String(e)); }
   if(btn) btn.disabled=false;
-  loadAdapters();
+  settleAdapters();
 }
 $('#refreshAdaptersBtn').addEventListener('click', refreshAdapters);
 $('#adapterInst').addEventListener('change', ()=>{ adapterPort=Number($('#adapterInst').value)||null; loadAdapters(); });

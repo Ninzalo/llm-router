@@ -90,6 +90,7 @@ function buildDom(data) {
       window.TextDecoder = TextDecoder;
       window.TextEncoder = TextEncoder;
       window.AbortController = AbortController;
+      let adapterPhase = null; // 0 = first GET after a toggle serves a transient state
       window.fetch = async (url, opts) => {
         const method = (opts && opts.method) || "GET";
         let body;
@@ -113,9 +114,17 @@ function buildDom(data) {
         else if (url === "/api/dashboard/restart") out = { ok: true, restarting: true, host: "127.0.0.1", port: 18590 };
         else if (url === "/api/run-instance") out = { ok: true, port: 18591, launch_pid: 99 };
         else if (url === "/api/rates/clear") out = { ok: true, cleared: 2 };
-        else if (String(url).startsWith("/api/adapters?")) out = data.adapters;
+        else if (String(url).startsWith("/api/adapters?")) {
+          // simulate the async adapter restart after a toggle: the first two
+          // reads report a transient state, later reads the settled card
+          if (adapterPhase !== null) {
+            adapterPhase++;
+            const started = adapterPhase > 2;
+            out = { ok: true, port: 18590, adapters: [{ name: "codex", enabled: true, port: 9100, listen: "127.0.0.1", running: true, managed: true, external: false, builtin: true, state: started ? null : "starting", pid: 4242, log_path: "/tmp/logs/adapter-codex.log" }] };
+          } else out = data.adapters;
+        }
         else if (String(url).startsWith("/api/adapters/mapping?")) out = data.mapping;
-        else if (method === "POST" && url === "/api/adapters/toggle") out = { ok: true, name: (body || {}).name, enabled: (body || {}).enabled };
+        else if (method === "POST" && url === "/api/adapters/toggle") { out = { ok: true, name: (body || {}).name, enabled: (body || {}).enabled }; if (adapterPhase === null) adapterPhase = 0; }
         else if (method === "POST" && url === "/api/adapters/mapping") out = { ok: true, name: (body || {}).name, adapters: [] };
         else out = { ok: true };
         return { ok: true, status: 200, json: async () => out, text: async () => JSON.stringify(out) };
@@ -815,6 +824,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("adapters: toggle -> POST /api/adapters/toggle {port:18590, name:'codex', enabled:true}",
         AD.calls.some(c => c.url === "/api/adapters/toggle" && c.method === "POST"
           && c.body && c.body.port === 18590 && c.body.name === "codex" && c.body.enabled === true));
+  // settle polling regression: the router restarts adapters asynchronously, so
+  // the card must reach the settled running state WITHOUT a manual page refresh
+  // (a single re-render used to race the restart and leave the stale card up)
+  await sleep(1400);
+  const adText3 = dAd.querySelector("#adapters").textContent;
+  const adRow3 = dAd.querySelector('#adapters [data-adapter-toggle="codex"]');
+  check("adapters: settle polling refreshes the card to running without a page reload",
+        /running/.test(adText3) && /4242/.test(adText3));
+  check("adapters: settle re-render keeps the toggle checked", !!adRow3 && adRow3.checked === true);
   domAd.window.close();
 
   console.log(`\nRESULT: ${passes} passed, ${failures} failed`);
