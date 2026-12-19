@@ -795,6 +795,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("adapters: first mapping upstream rendered", !!mapUp0 && mapUp0.value === "Qwen4-35B-A3B:Q4_XL");
   check("adapters: mapping default input populated",
         !!mapRoot && mapRoot.querySelector("[data-map-default]").value === "gpt-6.3-astra");
+  // status lines auto-hide after STATUS_TTL_MS (production: 30s); tests
+  // shorten it so the expiry is observable
+  wAd.STATUS_TTL_MS = 1200;
   // Add mapping -> a new empty row appears
   mapRoot.querySelector("[data-map-add]").click();
   await sleep(50);
@@ -807,6 +810,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   mapNew.querySelector("[data-map-upstream]").value = "SomeModel:Q4";
   mapRoot.querySelector("[data-map-save]").click();
   await sleep(150);
+  const adStMap = dAd.querySelector("#adStatus");
+  check("adapters: Save mapping shows a green status line",
+        /ok/.test(adStMap.className) && /Mapping saved/.test(adStMap.textContent));
   const mapCall = AD.calls.find(c => c.url === "/api/adapters/mapping" && c.method === "POST");
   check("adapters: Save mapping -> POST /api/adapters/mapping {port, name}",
         !!mapCall && mapCall.body && mapCall.body.port === 18590 && mapCall.body.name === "codex");
@@ -836,6 +842,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("adapters: toggle -> POST /api/adapters/toggle {port:18590, name:'codex', enabled:true}",
         AD.calls.some(c => c.url === "/api/adapters/toggle" && c.method === "POST"
           && c.body && c.body.port === 18590 && c.body.name === "codex" && c.body.enabled === true));
+  await sleep(800);   // past the first settle poll (~+800ms)
+  const adStTog = dAd.querySelector("#adStatus");
+  check("adapters: toggle status survives the settle polls (not wiped mid-restart)",
+        /ok/.test(adStTog.className) && adStTog.textContent.length > 0);
+  await sleep(600);   // ~+1400 total: card settled, status past its TTL
   // settle polling regression: the router restarts adapters asynchronously, so
   // the card must reach the settled running state WITHOUT a manual page refresh
   // (a single re-render used to race the restart and leave the stale card up)
@@ -851,7 +862,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const adRow4 = dAd.querySelector('#adapters [data-adapter-toggle="codex"]');
   adRow4.checked = false;
   adRow4.dispatchEvent(new wAd.Event("change"));
-  await sleep(1400);
+  await sleep(400);
+  const adStOff = dAd.querySelector("#adStatus");
+  check("adapters: disable shows a green status line right away",
+        /ok/.test(adStOff.className) && adStOff.textContent.length > 0);
+  await sleep(1000);   // past the 1200ms TTL: the line clears itself
   const adRow5 = dAd.querySelector('#adapters [data-adapter-toggle="codex"]');
   const adText4 = dAd.querySelector("#adapters").textContent;
   check("adapters: disable settle flips the switch off and the badge to stopped without a reload",

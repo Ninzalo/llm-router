@@ -407,11 +407,24 @@ function parseCtx(s){
 function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 async function jget(u){ const r=await fetch(u); if(!r.ok) throw new Error(u+' -> '+r.status); return r.json(); }
 async function jsend(u, body, method){ const r=await fetch(u,{method:method||'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); return r.json(); }
+// Status messages are transient feedback: a green (ok) line lingers for
+// STATUS_TTL_MS (30s by default; overridable for tests) and then clears
+// itself, so a panel is never left with a stale bar. Red (err) messages
+// stay until replaced. An empty message hides the bar outright.
+const statusTimers = new WeakMap();
+function statusTtl(){ const t=Number(globalThis.STATUS_TTL_MS); return t>0?t:30000; }
 function showStatus(el, ok, msg){
-  // an empty message must not leave an empty coloured bar behind: .ok/.err
-  // add background + padding, so reset to the hidden base class instead
+  const prev=statusTimers.get(el);
+  if(prev){ clearTimeout(prev); statusTimers.delete(el); }
   if(!String(msg==null?'':msg).trim()){ el.className='status'; el.textContent=''; return; }
   el.className='status '+(ok?'ok':'err'); el.textContent=msg;
+  if(ok){
+    const shown=msg;
+    statusTimers.set(el, setTimeout(()=>{
+      statusTimers.delete(el);
+      if(el.textContent===shown){ el.className='status'; el.textContent=''; }
+    }, statusTtl()));
+  }
 }
 
 /* ------------------------------ overview ------------------------------ */
@@ -682,9 +695,10 @@ async function loadAdapters(){
   const list=d.adapters||[];
   lastAdapters=list;
   const wrap=$('#adapters'); wrap.innerHTML='';
-  if(!list.length){ wrap.innerHTML='<div class="empty">No adapters available.</div>'; showStatus($('#adStatus'),true,''); return true; }
+  // settle polls must not wipe the action's status message: the bar owns
+  // its own 30s TTL now
+  if(!list.length){ wrap.innerHTML='<div class="empty">No adapters available.</div>'; return true; }
   list.forEach(a=>wrap.appendChild(renderAdapter(a, port)));
-  showStatus($('#adStatus'), true, '');
   return list.every(a=>a.state!=='starting'&&a.state!=='stopping');
 }
 // After a mutating action the router restarts the adapter ASYNCHRONOUSLY, so a
@@ -822,7 +836,7 @@ async function saveMapping(name, port, root){
     const desc=row.dataset.mapDesc||'';
     models[alias]= desc ? {upstream:upstream, description:desc} : upstream;
   });
-  if(err){ msg.textContent=err; msg.style.color='var(--red, #e5534b)'; return; }
+  if(err){ msg.textContent=err; msg.style.color='var(--red, #e5534b)'; showStatus($('#adStatus'), false, err); return; }
   msg.style.color='';
   const payload={port:port, name:name, models:models, default_model:(defEl?defEl.value.trim():'')||null};
   btn.disabled=true; msg.textContent='Saving…';
@@ -831,8 +845,9 @@ async function saveMapping(name, port, root){
     const j=await r.json().catch(()=>({}));
     if(!r.ok) throw new Error(j.error||('HTTP '+r.status));
     msg.textContent='Mapping saved — adapter restarted onto it.';
+    showStatus($('#adStatus'), true, 'Mapping saved — adapter restarted onto it.');
     settleAdapters();
-  }catch(e){ msg.textContent='Save failed: '+(e.message||e); msg.style.color='var(--red, #e5534b)'; }
+  }catch(e){ msg.textContent='Save failed: '+(e.message||e); msg.style.color='var(--red, #e5534b)'; showStatus($('#adStatus'), false, 'Save failed: '+(e.message||e)); }
   finally{ btn.disabled=false; }
 }
 async function toggleAdapter(name, port, enabled, cb){
