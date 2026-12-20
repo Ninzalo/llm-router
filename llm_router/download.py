@@ -255,8 +255,13 @@ class DownloadManager:
     # ------------------------------------------------------------- internals
     def _term_group(self, dl_id: str, sig=signal.SIGTERM):
         proc = self._procs.get(dl_id)
-        if proc is None or proc.poll() is not None:
+        if proc is None:
             return
+        # Signal the whole group unconditionally: the leader may already be
+        # dead (a zombie awaiting reap) while descendants spawned after the
+        # first signal still hold the pipe and run. Gating on proc.poll()
+        # would then swallow the overdue SIGKILL too. killpg on a vanished
+        # group raises ProcessLookupError, swallowed below.
         try:
             os.killpg(proc.pid, sig)
         except Exception:

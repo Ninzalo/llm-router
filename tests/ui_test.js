@@ -993,6 +993,48 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         && /No downloads yet/.test(dDl.querySelector("#dlList").textContent));
   domDl.window.close();
 
+  // Scenario: Overview model rows sorted chat->embedding, then context low->high
+  {
+    const S = makeData(true);
+    const mk = (name, kind, ctx) => ({ name, kind, external: true, port: 18510,
+      pid: null, active: false, running: false, state: "stopped",
+      context_length: ctx,
+      llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } });
+    // deliberately unsorted: embedding first, big chat before small, a chat
+    // with no context, and a third kind that should trail both groups
+    S.instances.instances[0].models = [
+      mk("emb-8k", "embedding", 8192),
+      mk("chat-256k", "chat", 262144),
+      mk("chat-4k", "chat", 4096),
+      mk("emb-4k", "embedding", 4096),
+      mk("chat-128k", "chat", 131072),
+      mk("chat-unk", "chat", null),
+      mk("rerank-4k", "rerank", 4096),
+    ];
+    const domS = buildDom(S);
+    const dS = domS.window.document;
+    await sleep(500); // let init() resolve /api/instances and render Overview
+    const rows = [...dS.querySelectorAll("#instances tbody tr")].map(tr => {
+      const cells = [...tr.children].map(td => td.textContent.trim());
+      return { name: cells[0], ctx: cells[1], kind: cells[2] };
+    });
+    check("overview: model rows sorted chat->embedding, context low->high",
+          JSON.stringify(rows.map(r => r.name))
+            === JSON.stringify(["chat-4k", "chat-128k", "chat-256k", "chat-unk",
+                                "emb-4k", "emb-8k", "rerank-4k"]),
+          JSON.stringify(rows.map(r => r.name)));
+    check("overview: sorted contexts display 4K, 128K, 256K, —, 4K, 8K, 4K",
+          JSON.stringify(rows.map(r => r.ctx))
+            === JSON.stringify(["4K", "128K", "256K", "—", "4K", "8K", "4K"]),
+          JSON.stringify(rows.map(r => r.ctx)));
+    check("overview: kind badges follow the sorted order",
+          JSON.stringify(rows.map(r => r.kind))
+            === JSON.stringify(["chat", "chat", "chat", "chat",
+                                "embedding", "embedding", "rerank"]),
+          JSON.stringify(rows.map(r => r.kind)));
+    domS.window.close();
+  }
+
   console.log(`\nRESULT: ${passes} passed, ${failures} failed`);
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error("test crashed:", e); process.exit(1); });

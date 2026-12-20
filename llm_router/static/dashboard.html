@@ -408,6 +408,16 @@ function fmtCtx(v){
   if(n>=1024){ const x=n/1024; return (Number.isInteger(x)?x:x.toFixed(1))+'K'; }
   return String(Math.round(n));
 }
+// Overview model rows: chat before embedding (other kinds last), then
+// ascending context length. Unknown lengths sort last within their kind;
+// full ties keep the backend's order (Array.sort is stable).
+function modelSortKey(m){
+  const k = m.kind || 'chat';
+  const rank = k === 'chat' ? 0 : k === 'embedding' ? 1 : 2;
+  // null/'' must be treated as unknown, not 0 (Number(null) === 0)
+  const raw = (m.context_length == null || m.context_length === '') ? NaN : Number(m.context_length);
+  return [rank, isFinite(raw) ? raw : Infinity];
+}
 // Parse a context-length entry: plain tokens ("262144") or binary-unit
 // shorthand ("256K", "128k", "1.5M", "2G"). '' -> null (leave the field
 // unset); anything unparseable -> NaN (the save is blocked with a clear
@@ -503,7 +513,10 @@ function renderInstance(inst){
       <th>Avg pp</th>
       <th>Avg tg</th>
     </tr></thead><tbody>`;
-    inst.models.forEach(m=>{
+    [...inst.models].sort((a,b)=>{
+      const ka=modelSortKey(a), kb=modelSortKey(b);
+      return ka[0]-kb[0] || ka[1]-kb[1];
+    }).forEach(m=>{
       const llm=m.llm||{};
       html += `<tr>
         <td><span class="mname" title="${esc(m.name)}">${esc(m.name)}</span></td>

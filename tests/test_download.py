@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -206,6 +207,35 @@ def main():
             r = wait_state(mgr, r["id"], TERMINAL_STATES)
             check(r and r["state"] == "stopped", "splash: manual stop ends stopped",
                   str(r and r["state"]))
+
+            # ---- _term_group signals the group even when the leader is a
+            #      zombie: a descendant spawned after the first SIGTERM must
+            #      still be killed (regression: gating on proc.poll() made
+            #      the overdue SIGKILL a no-op)
+            orphan = subprocess.Popen(
+                ["/bin/sh", "-c", "sleep 20 & exit 0"],
+                start_new_session=True, stdout=subprocess.DEVNULL)
+            time.sleep(0.5)  # leader exits, sleep 20 stays in its group
+            check(orphan.poll() is not None, "orphan: leader already dead")
+            children = []
+            for ln in subprocess.run(["ps", "-eo", "pid=,pgid=,command="],
+                                     capture_output=True, text=True).stdout.splitlines():
+                parts = ln.split(None, 2)
+                if len(parts) == 3 and parts[1] == str(orphan.pid) \
+                        and "sleep 20" in parts[2]:
+                    children.append(int(parts[0]))
+            check(bool(children), "orphan: a sleep 20 descendant is alive")
+            mgr._procs["orphan"] = orphan
+            mgr._term_group("orphan", signal.SIGKILL)
+            deadline = time.time() + 5
+            while time.time() < deadline and any(
+                    subprocess.run(["ps", "-p", str(c)], capture_output=True).returncode == 0
+                    for c in children):
+                time.sleep(0.2)
+            check(not any(subprocess.run(["ps", "-p", str(c)], capture_output=True).returncode == 0
+                          for c in children),
+                  "_term_group: kills descendants of a dead leader")
+            mgr._procs.pop("orphan", None)
 
             # ---- history removal: per-row delete and clear-all
             gone = mgr.start(f"{PY} -c 'import time; time.sleep(20)'", name="gone")
