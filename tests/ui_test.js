@@ -74,6 +74,14 @@ function makeData(running) {
       },
       default_model: "gpt-6.3-astra"
     },
+    downloads: {
+      ok: true,
+      downloads: [
+        { id: "dl-1", name: "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M",
+          command: "splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M",
+          state: "running", exit_code: null, pid: 4321, log_path: "/tmp/logs/download-dl-1.log" }
+      ]
+    },
     calls: []   // records (url, method, body) for action assertions
   };
 }
@@ -136,6 +144,21 @@ function buildDom(data) {
         else if (String(url).startsWith("/api/adapters/mapping?")) out = data.mapping;
         else if (method === "POST" && url === "/api/adapters/toggle") { out = { ok: true, name: (body || {}).name, enabled: (body || {}).enabled }; adapterDir = (body || {}).enabled !== false; adapterPhase = 0; }
         else if (method === "POST" && url === "/api/adapters/mapping") out = { ok: true, name: (body || {}).name, adapters: [] };
+        else if (String(url).startsWith("/api/downloads/") && String(url).includes("/log")) out = { ok: true, id: "dl-1", text: "fetching 45% …", size: 17 };
+        else if (url === "/api/downloads" && method === "GET") out = data.downloads;
+        else if (url === "/api/downloads" && method === "POST") {
+          const rec = { id: "dl-2", name: (body || {}).name || "new-download",
+            command: (body || {}).command, state: "running", exit_code: null,
+            pid: 5555, log_path: "/tmp/logs/download-dl-2.log" };
+          data.downloads.downloads.unshift(rec);
+          out = { ok: true, download: rec };
+        }
+        else if (method === "POST" && /^\/api\/downloads\/[^/]+\/stop$/.test(url)) {
+          const id = url.split("/")[3];
+          const rec = data.downloads.downloads.find(x => x.id === id);
+          if (rec) { rec.state = "stopped"; rec.pid = null; }
+          out = { ok: true, download: rec };
+        }
         else out = { ok: true };
         return { ok: true, status: 200, json: async () => out, text: async () => JSON.stringify(out) };
       };
@@ -166,7 +189,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("removed: 'Current prompt' metric tooltip gone", !tipSet.has("Most recent prompt-processing speed (tokens/sec) — how fast this instance is chewing through the prompt."));
   // Task 1: Overview -> Running Instances -> active model badge tooltip removed
   check("task1: active-model tooltip removed from tip set", !tipSet.has("This model is the instance's active model — /v1 requests are routed to it right now."));
-  check("5 tabs present", d.querySelectorAll(".tabs button").length === 5);
+  check("6 tabs present, Download between Config and Adapters",
+        [...d.querySelectorAll(".tabs button")].map(b => b.dataset.tab).join(",")
+        === "overview,run,config,download,adapters,logs");
   check("adapters tab present", !!d.querySelector('.tabs button[data-tab="adapters"]'));
 
   // overview rendering
@@ -876,6 +901,69 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("adapters: empty status line stays hidden (no empty green bar)",
         !!adStatus && adStatus.className === "status" && adStatus.textContent === "");
   domAd.window.close();
+
+  /* ---------- Download tab (rendering + start/stop/log) ---------- */
+  console.log("Scenario: Download tab");
+  const DL = makeData(true);
+  const domDl = buildDom(DL);
+  const wDl = domDl.window, dDl = wDl.document;
+  await sleep(500); // let init() resolve its fetches
+  const tabBtns = [...dDl.querySelectorAll(".tabs button")].map(b => b.dataset.tab);
+  check("downloads: tab button present", tabBtns.includes("download"));
+  check("downloads: tab sits between Config and Adapters",
+        tabBtns.indexOf("config") < tabBtns.indexOf("download")
+        && tabBtns.indexOf("download") < tabBtns.indexOf("adapters"));
+  dDl.querySelector('.tabs button[data-tab="download"]').click();
+  await sleep(250); // let refreshDownloads resolve
+  check("downloads: section activated on tab click",
+        dDl.querySelector("#tab-download").classList.contains("active"));
+  check("downloads: running row rendered from the API list",
+        /unsloth\/Qwen3\.8-27B-GGUF:UD-Q4_K_M/.test(dDl.querySelector("#dlList").textContent)
+        && /downloading/.test(dDl.querySelector("#dlList").textContent));
+  check("downloads: running row offers Stop and Log",
+        !!dDl.querySelector('#dlList [data-dl-stop="dl-1"]')
+        && !!dDl.querySelector('#dlList [data-dl-log="dl-1"]'));
+  // empty command is rejected with a red bar, no POST
+  dDl.querySelector("#dlCommand").value = "";
+  dDl.querySelector("#dlStart").click();
+  await sleep(120);
+  check("downloads: empty command shows an error and sends no POST",
+        /err/.test(dDl.querySelector("#dlStatus").className)
+        && !DL.calls.some(c => c.url === "/api/downloads" && c.method === "POST"));
+  // start a download: POST carries the command; the row appears after refresh
+  dDl.querySelector("#dlCommand").value = "hf download hf://unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/";
+  dDl.querySelector("#dlName").value = "qwen4";
+  dDl.querySelector("#dlStart").click();
+  await sleep(250);
+  check("downloads: Start POSTs /api/downloads {command,name}",
+        DL.calls.some(c => c.url === "/api/downloads" && c.method === "POST"
+          && c.body && c.body.command.includes("hf download") && c.body.name === "qwen4"));
+  check("downloads: green status line after start",
+        /ok/.test(dDl.querySelector("#dlStatus").className));
+  check("downloads: inputs cleared after start",
+        dDl.querySelector("#dlCommand").value === "" && dDl.querySelector("#dlName").value === "");
+  check("downloads: new row rendered in the list",
+        /qwen4/.test(dDl.querySelector("#dlList").textContent)
+        && !!dDl.querySelector('#dlList [data-dl-stop="dl-2"]'));
+  // log viewer: clicking Log shows the tail pre with the command's output
+  dDl.querySelector('#dlList [data-dl-log="dl-1"]').click();
+  await sleep(200);
+  check("downloads: Log click reveals the log pre with output",
+        dDl.querySelector("#dlLog").style.display === "block"
+        && /fetching 45%/.test(dDl.querySelector("#dlLog").textContent));
+  dDl.querySelector('#dlList [data-dl-log="dl-1"]').click();
+  await sleep(150);
+  check("downloads: Log click again hides the log pre",
+        dDl.querySelector("#dlLog").style.display === "none");
+  // stop a running download: POST stop, badge flips to stopped, Stop disappears
+  dDl.querySelector('#dlList [data-dl-stop="dl-1"]').click();
+  await sleep(250);
+  check("downloads: Stop POSTs /api/downloads/dl-1/stop",
+        DL.calls.some(c => c.url === "/api/downloads/dl-1/stop" && c.method === "POST"));
+  const dlText = dDl.querySelector("#dlList").textContent;
+  check("downloads: stopped row shows the stopped badge and no Stop button",
+        /stopped/.test(dlText) && !dDl.querySelector('#dlList [data-dl-stop="dl-1"]'));
+  domDl.window.close();
 
   console.log(`\nRESULT: ${passes} passed, ${failures} failed`);
   process.exit(failures ? 1 : 0);

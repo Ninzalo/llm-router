@@ -1,0 +1,279 @@
+"""Model downloads: run a download command and stop it at the server step.
+
+`llm-router download "<command>"` (and the dashboard's Download tab) run a
+user-supplied command — typically one of:
+
+* ``splash serve --model org/repo:QUANT``   — downloads, then serves
+* ``llama serve -hf org/repo:QUANT …``      — downloads, then serves
+* ``hf download hf://org/repo/path/``       — downloads and exits
+
+The point is to do only the download work: commands that exit on their own
+(``hf download``) run to completion, and commands that go on to start a server
+are stopped as soon as the server step begins. The server step is detected two
+ways, either suffices:
+
+* a known "server ready" marker in the command's output (splash prints
+  ``Ready · <model> · …``, llama.cpp prints ``listening on http://…``), or
+* the process group opening a listening TCP socket (generic fallback for any
+  other server).
+
+The model stays on disk; no server is left holding RAM or a port. The manager
+is plain threads (no asyncio) so the FastAPI dashboard routes and the CLI can
+share it synchronously. Logs go to ``<log_dir>/download-<id>.log``.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import signal
+import subprocess
+import threading
+import time
+import uuid
+
+# Markers that mean "the download is done and the server is coming up".
+# Encoded to UTF-8 bytes at match time. Keep tight: a false positive kills a
+# download that was still working.
+SERVER_READY_PATTERNS = (
+    "Ready \u00b7 ",                # splash: "Ready · <model> · context 128K · http://…"
+    "listening on http",           # llama.cpp: "server_on_li: listening on http://…"
+    "Uvicorn running on",          # uvicorn-based servers
+    "Application startup complete",  # uvicorn/gunicorn startup banner
+)
+
+# States a download can end in; anything else is live.
+TERMINAL_STATES = ("done", "failed", "downloaded", "stopped")
+
+# Grace between SIGTERM and SIGKILL when stopping a detected server.
+STOP_GRACE_SECONDS = 10.0
+
+# How often the socket poller looks for a listening TCP socket.
+SOCKET_POLL_SECONDS = 2.0
+
+
+def derive_name(command: str) -> str:
+    """A human label for a download command: the model it names, else a prefix."""
+    m = re.search(r"--?(?:model|hf)[= ](\S+)", command)
+    if m:
+        return m.group(1)
+    m = re.search(r"hf://(\S+)", command)
+    if m:
+        return m.group(1).rstrip("/")
+    return command.strip()[:60]
+
+
+def _slug(name: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")
+    return s[:48] or "dl"
+
+
+def _pid_group_has_listener(pgid: int) -> bool:
+    """True if any process in the given process group listens on a TCP port.
+
+    The child is spawned with ``start_new_session=True`` so it leads its own
+    process group; descendants that don't re-setsid inherit that group, which
+    is what makes this work when a launcher (splash) spawns the actual server
+    as a child.
+    """
+    try:
+        ps = subprocess.run(["ps", "-eo", "pid=,pgid="],
+                            capture_output=True, text=True, timeout=10)
+        pids = [ln.split()[0] for ln in ps.stdout.splitlines()
+                if len(ln.split()) == 2 and ln.split()[1] == str(pgid)]
+        if not pids:
+            pids = [str(pgid)]
+        lo = subprocess.run(["lsof", "-a", "-p", ",".join(pids),
+                             "-iTCP", "-sTCP:LISTEN"],
+                            capture_output=True, text=True, timeout=10)
+        return bool(lo.stdout.strip())
+    except Exception:
+        return False
+
+
+class DownloadManager:
+    """Runs download commands, watches for the server step, stops it there."""
+
+    def __init__(self, log_dir: str):
+        self.log_dir = log_dir
+        os.makedirs(log_dir, exist_ok=True)
+        self._records: dict[str, dict] = {}
+        self._procs: dict[str, subprocess.Popen] = {}
+        self._lock = threading.Lock()
+        self._poll_stop = threading.Event()
+        self._poller = threading.Thread(target=self._poll_sockets, daemon=True,
+                                        name="download-sockets")
+        self._poller.start()
+
+    def close(self):
+        self._poll_stop.set()
+
+    # ------------------------------------------------------------- queries
+    def list(self) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in sorted(self._records.values(),
+                                            key=lambda r: r["started_at"],
+                                            reverse=True)]
+
+    def get(self, dl_id: str) -> dict | None:
+        with self._lock:
+            r = self._records.get(dl_id)
+            return dict(r) if r else None
+
+    def log_tail(self, dl_id: str, nbytes: int = 16384) -> tuple[str, int]:
+        """Last ``nbytes`` of the download log plus the file size."""
+        with self._lock:
+            r = self._records.get(dl_id)
+        if not r:
+            return "", 0
+        try:
+            size = os.path.getsize(r["log_path"])
+            with open(r["log_path"], "rb") as f:
+                if size > nbytes:
+                    f.seek(size - nbytes)
+                data = f.read()
+            return data.decode("utf-8", "replace"), size
+        except OSError:
+            return "", 0
+
+    # ------------------------------------------------------------- control
+    def start(self, command: str, name: str | None = None) -> dict:
+        command = (command or "").strip()
+        if not command:
+            raise ValueError("empty command")
+        with self._lock:
+            for r in self._records.values():
+                if r["state"] in ("running", "stopping") and r["command"] == command:
+                    raise ValueError(
+                        f"a download of the same command is already running ({r['id']})")
+            name = (name or "").strip() or derive_name(command)
+            dl_id = f"dl-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+            rec = {
+                "id": dl_id,
+                "name": name,
+                "command": command,
+                "state": "running",
+                "exit_code": None,
+                "pid": None,
+                "started_at": time.time(),
+                "ended_at": None,
+                "log_path": os.path.join(self.log_dir, dl_id + ".log"),
+                "server_detected_at": None,
+                "stop_reason": None,
+                "log_size": 0,
+            }
+            self._records[dl_id] = rec
+        try:
+            proc = subprocess.Popen(
+                shlex.split(command),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except Exception as e:
+            with self._lock:
+                rec["state"] = "failed"
+                rec["ended_at"] = time.time()
+                rec["exit_code"] = None
+                rec["stop_reason"] = f"spawn failed: {e}"
+            raise ValueError(f"could not start command: {e}") from e
+        with self._lock:
+            rec["pid"] = proc.pid
+        self._procs[dl_id] = proc
+        threading.Thread(target=self._pump, args=(dl_id, proc), daemon=True,
+                         name=f"download-{_slug(name)[:24]}").start()
+        return dict(rec)
+
+    def stop(self, dl_id: str) -> bool:
+        """User-requested stop. Returns False for unknown/finished downloads."""
+        with self._lock:
+            rec = self._records.get(dl_id)
+            if not rec or rec["state"] not in ("running", "stopping"):
+                return False
+            rec["state"] = "stopping"
+            rec["stop_reason"] = rec["stop_reason"] or "user"
+            rec["stopping_since"] = time.time()
+        self._term_group(dl_id)
+        return True
+
+    # ------------------------------------------------------------- internals
+    def _term_group(self, dl_id: str, sig=signal.SIGTERM):
+        proc = self._procs.get(dl_id)
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, sig)
+        except Exception:
+            pass
+
+    def _begin_stop(self, dl_id: str, reason: str):
+        """Server step detected: stop the process, remember why."""
+        with self._lock:
+            rec = self._records.get(dl_id)
+            if not rec or rec["state"] != "running":
+                return
+            rec["state"] = "stopping"
+            rec["server_detected_at"] = time.time()
+            rec["stop_reason"] = reason
+            rec["stopping_since"] = time.time()
+        self._term_group(dl_id)
+
+    def _pump(self, dl_id: str, proc: subprocess.Popen):
+        """Copy the command's output to the log file; watch for markers."""
+        rec = self._records[dl_id]
+        tail = b""
+        try:
+            with open(rec["log_path"], "wb") as fh:
+                while True:
+                    # os.read on the pipe fd: returns as soon as ANY data is
+                    # available. BufferedReader.read(n) would block until n
+                    # bytes or EOF, stalling short-output commands forever.
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    fh.flush()
+                    with self._lock:
+                        rec["log_size"] = os.fstat(fh.fileno()).st_size
+                    tail = (tail + chunk)[-256:]
+                    with self._lock:
+                        live = rec["state"] == "running"
+                    if live and self._marker_hit(tail):
+                        self._begin_stop(dl_id, "server-ready marker")
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        rc = proc.wait()
+        with self._lock:
+            rec["exit_code"] = rc
+            rec["ended_at"] = time.time()
+            if rec["state"] == "stopping":
+                rec["state"] = "stopped" if rec["stop_reason"] == "user" else "downloaded"
+            else:
+                rec["state"] = "done" if rc == 0 else "failed"
+
+    @staticmethod
+    def _marker_hit(tail: bytes) -> bool:
+        for pat in SERVER_READY_PATTERNS:
+            if pat.encode("utf-8") in tail:
+                return True
+        return False
+
+    def _poll_sockets(self):
+        """Generic fallback: kill the process once it opens a listening socket."""
+        while not self._poll_stop.wait(SOCKET_POLL_SECONDS):
+            now = time.time()
+            with self._lock:
+                running = [(i, r["pid"]) for i, r in self._records.items()
+                           if r["state"] == "running" and r["pid"]]
+                overdue = [(i, r["pid"]) for i, r in self._records.items()
+                           if r["state"] == "stopping" and r["pid"]
+                           and now - r.get("stopping_since", now) > STOP_GRACE_SECONDS]
+            for dl_id, pid in running:
+                if _pid_group_has_listener(pid):
+                    self._begin_stop(dl_id, "listening socket")
+            for dl_id, pid in overdue:
+                self._term_group(dl_id, signal.SIGKILL)

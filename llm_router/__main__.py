@@ -28,6 +28,10 @@ Commands (usable from any directory; the router's own venv is used automatically
       Show live state of a *running* router (admin API).
   llm-router switch  <model> [--config P] ...
       Make a preconfigured model the active one (running router).
+  llm-router download "<command>" [--name N]
+      Download a model to disk: run a download command (splash serve / llama
+      serve / hf download …) and stop it as soon as its server step begins,
+      so only the download work happens. Streams the command's output.
 
 Every command also accepts --help / -h, which prints its full markdown-styled
 description + arguments. `llm-router --help` (or no arguments) shows everything.
@@ -1059,6 +1063,62 @@ def cmd_stop_model(args) -> int:
 
 
 # ---------------------------------------------------------------------- adapter
+def cmd_download(args) -> int:
+    """Run a download command and stop it at the server step (see cmd_download's HELP)."""
+    from .download import TERMINAL_STATES, DownloadManager
+
+    cfg = None
+    try:
+        cfg = load_config(resolve_config(args.config))
+    except Exception:
+        pass
+    log_dir = (getattr(cfg, "log_dir", None) if cfg else None) or os.path.join(
+        os.path.expanduser("~"), ".config", "llm-router", "downloads")
+    mgr = DownloadManager(log_dir)
+    try:
+        rec = mgr.start(args.command, name=args.name)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print(f"download {rec['id']}: {rec['name']}")
+    print(f"log: {rec['log_path']}")
+    sys.stdout.flush()
+    pos = 0
+    try:
+        while True:
+            try:
+                with open(rec["log_path"], "rb") as f:
+                    f.seek(pos)
+                    data = f.read()
+                    pos = f.tell()
+                if data:
+                    sys.stdout.write(data.decode("utf-8", "replace"))
+                    sys.stdout.flush()
+            except OSError:
+                pass
+            state = (mgr.get(rec["id"]) or {}).get("state", "running")
+            if state in TERMINAL_STATES:
+                break
+            time.sleep(0.3)
+    except KeyboardInterrupt:
+        mgr.stop(rec["id"])
+        print("\nstopped (interrupted)")
+        mgr.close()
+        return 130
+    rec = mgr.get(rec["id"]) or rec
+    mgr.close()
+    if rec["state"] == "downloaded":
+        print(f"\ndownload complete — server stopped at its start "
+              f"({rec['stop_reason']}); exit {rec['exit_code']}")
+        return 0
+    if rec["state"] == "done":
+        print("\ndownload complete (command exited 0)")
+        return 0
+    print(f"\ndownload {rec['state']} (exit {rec['exit_code']}); "
+          f"log: {rec['log_path']}", file=sys.stderr)
+    return 1
+
+
 def cmd_adapter(args) -> int:
     """`llm-router adapter run|stop|status|list [name]` — manage adapter
     processes (e.g. the Codex app adapter) through the running router.
@@ -1227,6 +1287,7 @@ transparently proxies the OpenAI API (`/v1/chat/completions`, `/v1/embeddings`,
 | `stop`               | stop all router instances; graceful shutdown stops the active model |
 | `stop-model <model>` | stop one model via the running router (the router keeps running) |
 | `switch <model>`     | make a preconfigured model the active one (memory-safe) |
+| `download "<cmd>"`   | download a model: run a download command, stop it at the server step |
 | `status`             | show status of ALL running instances (`--port N` for one; `--json`) |
 | `models`             | list preconfigured models (name, kind, target, context, reasoning) |
 | `check`              | validate the config and print the resolved specs (no server) |
@@ -1494,6 +1555,49 @@ starter template is written first. Use `--print` to just show the path.
 """,
 }
 
+
+HELP["download"] = """# llm-router download
+
+Run a **download command** and stop it as soon as its server step begins, so
+only the download work happens — the model lands on disk and no server is
+left holding RAM or a port.
+
+Works with the usual tools:
+
+    llm-router download "splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M"
+    llm-router download "llama serve -hf unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M -hfd z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M --spec-type draft-dflash"
+    llm-router download "hf download hf://unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/"
+
+## Usage
+
+    llm-router download "<command>" [--name N] [--config P]
+
+## Arguments
+
+| argument            | description |
+|---|---|
+| `<command>`         | the full download command, quoted (split like a shell command line) |
+| `--name N`          | label for the download (default: derived from the command's model) |
+| `-c, --config P`    | config file (its `log_dir` receives the download log) |
+
+## How the server step is detected
+
+The command is stopped (SIGTERM to its process group) when EITHER fires:
+
+- a server-ready marker in its output: splash prints `Ready · <model> · …`,
+  llama.cpp prints `listening on http://…` (uvicorn banners also count);
+- the process group opens a listening TCP socket (generic fallback).
+
+Commands that exit on their own (`hf download`) simply run to completion;
+their exit code decides success.
+
+## Notes
+
+- Output streams to your terminal and is logged to
+  `<log_dir>/download-<id>.log` (the dashboard's Download tab shows the same).
+- Ctrl+C stops the download (the command's process group is terminated).
+- Exit code: 0 on success (`done` / `downloaded`), 1 otherwise.
+"""
 
 HELP["start"] = HELP["run"]   # hidden backward-compat alias for `run`
 
@@ -2218,6 +2322,16 @@ def main(argv=None) -> int:
     p.add_argument("--base-url", default=None,
                    help="router instance URL (else the config's router host/port)")
     p.set_defaults(func=cmd_adapter)
+
+    p = sub.add_parser("download",
+                       help="download a model: run a download command and stop it at the server step")
+    p.add_argument("command",
+                   help='the full download command, quoted (e.g. "splash serve --model org/repo:QUANT")')
+    p.add_argument("--name", default=None,
+                   help="label for the download (default: derived from the command's model)")
+    p.add_argument("--config", "-c", default=None,
+                   help="config file (its log_dir receives the download log)")
+    p.set_defaults(func=cmd_download)
 
     args = parser.parse_args(argv)
     if not getattr(args, "command", None):

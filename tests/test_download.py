@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""
+Download-manager tests — `llm-router download "<command>"` and the dashboard's
+Download tab backend.
+
+Covers the pieces that make a download command do only the download work:
+
+  * derive_name — the label taken from a command's --model / -hf / hf:// URL;
+  * commands that exit on their own (the `hf download` shape): exit 0 -> done,
+    exit N -> failed, output lands in the per-download log;
+  * commands that go on to serve (the `splash serve` / `llama serve` shape):
+    stopped at the server step, detected either by a server-ready marker in
+    the output or by the process group opening a listening TCP socket; the
+    final state is `downloaded` and the process group is really gone;
+  * duplicate-command guard, user stop, log tail;
+  * the CLI surface (`download --help` prints the command's help).
+
+Isolated 18xxx ports only. Never touches the real router (:8787/:8788), the
+live codex adapters (:8790/:8791), or the splash/llama servers (:8080/:8081).
+"""
+from __future__ import annotations
+
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))          # tests/
+os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
+PY = sys.executable
+
+from llm_router.download import TERMINAL_STATES, DownloadManager, derive_name
+
+failures = 0
+passes = 0
+
+
+def check(cond, label, detail=""):
+    global failures, passes
+    if cond:
+        passes += 1
+        print(f"  ok  {label}")
+    else:
+        failures += 1
+        print(f"FAIL  {label}" + (f"  [{detail}]" if detail else ""))
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def pick_18xxx():
+    """A free port in the test range (the suites' convention)."""
+    for p in range(18960, 18999):
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", p))
+            s.close()
+            return p
+        except OSError:
+            s.close()
+    raise RuntimeError("no free 18xxx port")
+
+
+def wait_state(mgr, dl_id, states, timeout=15.0):
+    """Poll until the record's state is in `states` (or timeout)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r = mgr.get(dl_id)
+        if r and r["state"] in states:
+            return r
+        time.sleep(0.2)
+    return mgr.get(dl_id)
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def main():
+    print("download: derive_name")
+    check(derive_name("splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M")
+          == "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M", "derive_name: --model")
+    check(derive_name("llama serve -hf Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0 --port 8081")
+          == "Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0", "derive_name: -hf")
+    check(derive_name("hf download hf://unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/")
+          == "unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL", "derive_name: hf:// URL")
+    check(derive_name("some odd command") == "some odd command", "derive_name: fallback prefix")
+
+    with tempfile.TemporaryDirectory(prefix="dl-test-") as tmp:
+        mgr = DownloadManager(tmp)
+        try:
+            # ---- command that exits on its own (the `hf download` shape)
+            r = mgr.start(f"{PY} -c 'print(\"fetching files\"); print(\"download ok\")'")
+            r = wait_state(mgr, r["id"], TERMINAL_STATES)
+            check(r and r["state"] == "done", "exit-0 command ends done", str(r and r["state"]))
+            check(r and r["exit_code"] == 0, "exit-0 command records exit code 0")
+            text, size = mgr.log_tail(r["id"])
+            check("download ok" in text and size > 0, "exit-0 command output is logged")
+
+            r = mgr.start(f"{PY} -c 'import sys; print(\"boom\", file=sys.stderr); sys.exit(3)'")
+            r = wait_state(mgr, r["id"], TERMINAL_STATES)
+            check(r and r["state"] == "failed", "exit-3 command ends failed", str(r and r["state"]))
+            check(r and r["exit_code"] == 3, "exit-3 command records exit code 3")
+
+            # ---- duplicate guard while one is running
+            slow = mgr.start(f"{PY} -c 'import time; time.sleep(20)'")
+            try:
+                mgr.start(f"{PY} -c 'import time; time.sleep(20)'")
+                check(False, "duplicate running command is refused")
+            except ValueError:
+                check(True, "duplicate running command is refused")
+            check(mgr.stop(slow["id"]) is True, "user stop of a running download")
+            r = wait_state(mgr, slow["id"], TERMINAL_STATES)
+            check(r and r["state"] == "stopped", "user stop ends stopped", str(r and r["state"]))
+
+            # ---- server-ready marker stops a serve-style command
+            code = ("import time,sys; "
+                    "print('13:22:58 Ready · unsloth/X · context 128K · http://0.0.0.0:18999'); "
+                    "sys.stdout.flush(); time.sleep(60)")
+            r = mgr.start(shlex.join([PY, "-c", code]))
+            r = wait_state(mgr, r["id"], TERMINAL_STATES)
+            check(r and r["state"] == "downloaded",
+                  "marker: serve-style command ends downloaded", str(r and r["state"]))
+            check(r and r["stop_reason"] == "server-ready marker", "marker: stop reason recorded",
+                  str(r and r["stop_reason"]))
+            check(r and not pid_alive(r["pid"]), "marker: process group is gone")
+
+            # ---- listening-socket fallback stops any server
+            port = pick_18xxx()
+            r = mgr.start(shlex.join([PY, "-m", "http.server", str(port), "--bind", "127.0.0.1"]))
+            r = wait_state(mgr, r["id"], TERMINAL_STATES, timeout=20)
+            check(r and r["state"] == "downloaded",
+                  "socket: listening server is stopped at its start", str(r and r["state"]))
+            check(r and r["stop_reason"] == "listening socket", "socket: stop reason recorded",
+                  str(r and r["stop_reason"]))
+            check(r and not pid_alive(r["pid"]), "socket: process group is gone")
+            # and the port is really free again
+            s = socket.socket()
+            try:
+                s.bind(("127.0.0.1", port))
+                check(True, "socket: port released after the stop")
+            except OSError as e:
+                check(False, "socket: port released after the stop", str(e))
+            finally:
+                s.close()
+
+            # ---- concurrent downloads coexist (distinct commands)
+            a = mgr.start(f"{PY} -c 'import time; time.sleep(8)'", name="one")
+            b = mgr.start(f"{PY} -c 'import time; time.sleep(9)'", name="two")
+            time.sleep(1.0)
+            ids = {x["id"] for x in mgr.list()}
+            check(a["id"] in ids and b["id"] in ids and a["id"] != b["id"],
+                  "concurrent: two downloads run at once")
+            check(len(mgr.list()) >= 3, "concurrent: list reports every download")
+            mgr.stop(a["id"])
+            mgr.stop(b["id"])
+        finally:
+            mgr.close()
+
+    # ---- CLI surface
+    p = subprocess.run([PY, "-m", "llm_router", "download", "--help"],
+                       capture_output=True, text=True, cwd=ROOT + "/..")
+    check(p.returncode == 0 and "# llm-router download" in p.stdout,
+          "cli: `download --help` prints the command help", p.stdout[:80])
+
+    print(f"\nRESULT: {passes} passed, {failures} failed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

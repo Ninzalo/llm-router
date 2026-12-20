@@ -42,6 +42,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from . import __version__
 from .config import load_config, safe_filename, set_adapter_options
+from .download import DownloadManager
 from .__main__ import (
     _is_router_server, _log_file, _pid_alive, _pid_file, _read_pid,
     _running_instances, _state_dir, resolve_config,
@@ -1261,6 +1262,58 @@ def build_dashboard_app() -> FastAPI:
                                  "adapters": body.get("adapters", [])})
         return JSONResponse({"error": body.get("error") or f"router returned {r.status_code}",
                              "port": port, "name": name}, r.status_code)
+
+    # -------------------------------------------------------------- downloads
+    # Model downloads (the Download tab + `llm-router download`): run a
+    # download command and stop it at the server step. The manager lives in
+    # the dashboard process so several downloads can run at once and their
+    # logs are viewable here; the CLI uses the same class standalone.
+    def _downloads_mgr():
+        mgr = getattr(app.state, "downloads", None)
+        if mgr is None:
+            cfg = _default_cfg()
+            log_dir = (getattr(cfg, "log_dir", None) if cfg else None) or \
+                os.path.join(_state_dir(), "downloads")
+            mgr = DownloadManager(log_dir)
+            app.state.downloads = mgr
+        return mgr
+
+    @app.get("/api/downloads")
+    def api_downloads():
+        return JSONResponse({"ok": True, "downloads": _downloads_mgr().list()})
+
+    @app.post("/api/downloads")
+    def api_downloads_start(req: dict):
+        """Start a download: ``{"command": "...", "name": optional}``."""
+        if not isinstance(req, dict):
+            return JSONResponse({"error": "json body required"}, status_code=400)
+        command = req.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return JSONResponse({"error": "command (non-empty str) required"},
+                                status_code=400)
+        try:
+            rec = _downloads_mgr().start(command, name=req.get("name"))
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=409)
+        return JSONResponse({"ok": True, "download": rec})
+
+    @app.post("/api/downloads/{dl_id}/stop")
+    def api_downloads_stop(dl_id: str):
+        mgr = _downloads_mgr()
+        if mgr.get(dl_id) is None:
+            return JSONResponse({"error": f"unknown download {dl_id}"}, status_code=404)
+        if not mgr.stop(dl_id):
+            return JSONResponse({"error": f"download {dl_id} is not running"},
+                                status_code=409)
+        return JSONResponse({"ok": True, "download": mgr.get(dl_id)})
+
+    @app.get("/api/downloads/{dl_id}/log")
+    def api_downloads_log(dl_id: str, nbytes: int = 16384):
+        mgr = _downloads_mgr()
+        if mgr.get(dl_id) is None:
+            return JSONResponse({"error": f"unknown download {dl_id}"}, status_code=404)
+        text, size = mgr.log_tail(dl_id, max(1024, min(nbytes, 1 << 20)))
+        return JSONResponse({"ok": True, "id": dl_id, "text": text, "size": size})
 
     @app.get("/api/logs")
     async def api_logs():
