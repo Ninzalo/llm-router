@@ -233,11 +233,12 @@
   <section class="tab" id="tab-download">
     <div class="card">
       <h2>Download models <span class="tip" data-tip="Run a download command (splash serve / llama serve / hf download …) and it is stopped as soon as its server step begins — only the download work happens, so no server is left holding RAM or a port. Several downloads can run at once; click Log on a row to watch its output.">?</span></h2>
-      <div class="meta">The command is split like a shell command line. The server step is detected by a server-ready marker in the output or by the process opening a listening TCP socket; commands that exit on their own (hf download) run to completion.</div>
+      <div class="meta">The command is split like a shell command line. The server step is detected by a server-ready marker in the output or by the process opening a listening TCP socket; commands that exit on their own (hf download) run to completion. splash is the exception: it stops at the start of its serve phase — after the download, before warm-up. The trash icon on a row removes that entry (stopping it if it still runs); Clear history removes them all.</div>
       <div class="row" style="flex-wrap:wrap;gap:6px">
         <input type="text" id="dlCommand" style="flex:1;min-width:320px" spellcheck="false" placeholder="splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M   ·   hf download hf://unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/">
         <input type="text" id="dlName" style="width:170px" spellcheck="false" placeholder="name (optional)">
         <button class="btn" id="dlStart">Start download</button>
+        <button class="btn ghost" id="dlClear" title="Clear the whole download history — running downloads are stopped and every entry removed. Log files stay on disk.">Clear history</button>
       </div>
       <div class="status" id="dlStatus"></div>
       <div id="dlList" style="margin-top:12px"></div>
@@ -679,6 +680,7 @@ function startPolling(){
 // socket). Several may run at once; while the tab is open the list refreshes
 // every 3s and an opened log tails every 3s (same cadence, one timer).
 let dlLogId=null;
+const DL_TRASH_SVG='<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4h11M6.5 4V2.5h3V4M4.2 4l.7 9.5h6.2L11.8 4M6.6 6.5v5M9.4 6.5v5"/></svg>';
 async function refreshDownloads(){
   let d; try{ d=await jget('/api/downloads'); }catch(e){ return; }
   const wrap=$('#dlList'); if(!wrap) return;
@@ -705,11 +707,13 @@ function renderDownload(r){
     <span class="spacer"></span>
     <button class="btn ghost sm" data-dl-log="${esc(r.id)}">${dlLogId===r.id?'Hide log':'Log'}</button>
     ${live?`<button class="btn ghost sm" data-dl-stop="${esc(r.id)}">Stop</button>`:''}
+    <button class="btn ghost sm" data-dl-del="${esc(r.id)}" title="Remove from history (stops it if still running)">${DL_TRASH_SVG}</button>
   </div>
   <div class="row" style="margin-top:6px"><span class="hint" style="word-break:break-all">${esc(r.command)}</span></div>`;
   div.querySelector('[data-dl-log]').addEventListener('click',()=>toggleDlLog(r.id));
   const st=div.querySelector('[data-dl-stop]');
   if(st) st.addEventListener('click',()=>stopDownload(r.id));
+  div.querySelector('[data-dl-del]').addEventListener('click',()=>deleteDownload(r.id));
   return div;
 }
 async function startDownload(){
@@ -743,7 +747,24 @@ async function refreshDlLog(){
   p.textContent=(d.text&&d.text.trim())?d.text:'(no output yet)';
   if(atBottom) p.scrollTop=p.scrollHeight;
 }
+async function deleteDownload(id){
+  let d; try{ d=await jsend('/api/downloads/'+encodeURIComponent(id)+'/delete',{}); }
+  catch(e){ showStatus($('#dlStatus'),false,'delete failed: '+e); return; }
+  if(d.error){ showStatus($('#dlStatus'),false,d.error); return; }
+  if(dlLogId===id){ dlLogId=null; const p=$('#dlLog'); p.style.display='none'; p.textContent=''; }
+  showStatus($('#dlStatus'),true,'removed '+id+' from history');
+  await refreshDownloads();
+}
+async function clearHistory(){
+  let d; try{ d=await jsend('/api/downloads/clear',{}); }
+  catch(e){ showStatus($('#dlStatus'),false,'clear failed: '+e); return; }
+  if(d.error){ showStatus($('#dlStatus'),false,d.error); return; }
+  dlLogId=null; const p=$('#dlLog'); p.style.display='none'; p.textContent='';
+  showStatus($('#dlStatus'),true, d.removed? `cleared ${d.removed} download${d.removed===1?'':'s'}` : 'nothing to clear');
+  await refreshDownloads();
+}
 $('#dlStart').addEventListener('click',startDownload);
+$('#dlClear').addEventListener('click',clearHistory);
 $('#dlCommand').addEventListener('keydown',e=>{ if(e.key==='Enter') startDownload(); });
 setInterval(()=>{
   const t=$('#tab-download');

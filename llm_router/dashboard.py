@@ -1307,6 +1307,19 @@ def build_dashboard_app() -> FastAPI:
                                 status_code=409)
         return JSONResponse({"ok": True, "download": mgr.get(dl_id)})
 
+    @app.post("/api/downloads/clear")
+    def api_downloads_clear():
+        """Drop the whole download history (live downloads are stopped first)."""
+        removed = _downloads_mgr().clear()
+        return JSONResponse({"ok": True, "removed": removed})
+
+    @app.post("/api/downloads/{dl_id}/delete")
+    def api_downloads_delete(dl_id: str):
+        """Drop one record from the history (a live download is stopped first)."""
+        if not _downloads_mgr().remove(dl_id):
+            return JSONResponse({"error": f"unknown download {dl_id}"}, status_code=404)
+        return JSONResponse({"ok": True, "id": dl_id})
+
     @app.get("/api/downloads/{dl_id}/log")
     def api_downloads_log(dl_id: str, nbytes: int = 16384):
         mgr = _downloads_mgr()

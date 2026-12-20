@@ -170,6 +170,64 @@ def main():
             check(len(mgr.list()) >= 3, "concurrent: list reports every download")
             mgr.stop(a["id"])
             mgr.stop(b["id"])
+
+            # ---- splash: stops at the serve-phase start, warm-up skipped
+            fake = os.path.join(tmp, "splash")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\n"
+                        "echo 'Loading · fake/model'\n"
+                        "sleep 20\n")
+            os.chmod(fake, 0o755)
+            r = mgr.start(shlex.join([fake]))
+            r = wait_state(mgr, r["id"], TERMINAL_STATES)
+            check(r and r["state"] == "downloaded",
+                  "splash: stopped at serve-phase start", str(r and r["state"]))
+            check(r and r["stop_reason"] == "serve-phase start (splash)",
+                  "splash: stop reason is the serve-phase start",
+                  str(r and r["stop_reason"]))
+            check(r and not pid_alive(r["pid"]), "splash: process group is gone")
+
+            # ---- splash skips the listening-socket fallback (splash binds
+            #      early but activates only after warm-up)
+            port2 = pick_18xxx()
+            os.makedirs(os.path.join(tmp, "bin"), exist_ok=True)
+            fake2 = os.path.join(tmp, "bin", "splash")
+            with open(fake2, "w") as f:
+                f.write("#!/bin/sh\n"
+                        f"exec {PY} -m http.server {port2} --bind 127.0.0.1\n")
+            os.chmod(fake2, 0o755)
+            r = mgr.start(shlex.join([fake2]))
+            time.sleep(5.0)  # longer than a few socket-poll cycles
+            rec = mgr.get(r["id"])
+            check(rec and rec["state"] == "running",
+                  "splash: listening socket does NOT stop a splash command",
+                  str(rec and rec["state"]))
+            check(mgr.stop(r["id"]) is True, "splash: manual stop still works")
+            r = wait_state(mgr, r["id"], TERMINAL_STATES)
+            check(r and r["state"] == "stopped", "splash: manual stop ends stopped",
+                  str(r and r["state"]))
+
+            # ---- history removal: per-row delete and clear-all
+            gone = mgr.start(f"{PY} -c 'import time; time.sleep(20)'", name="gone")
+            time.sleep(0.5)
+            check(mgr.remove(gone["id"]) is True, "remove: live download removed")
+            check(mgr.get(gone["id"]) is None and gone["id"] not in
+                  {x["id"] for x in mgr.list()}, "remove: record gone from list")
+            deadline = time.time() + 10
+            while time.time() < deadline and pid_alive(gone["pid"]):
+                time.sleep(0.2)
+            check(not pid_alive(gone["pid"]), "remove: stopped download's process is gone")
+            check(mgr.remove("no-such-id") is False, "remove: unknown id -> False")
+            d1 = mgr.start(f"{PY} -c 'print(1)'")
+            wait_state(mgr, d1["id"], TERMINAL_STATES)
+            d2 = mgr.start(f"{PY} -c 'import time; time.sleep(20)'", name="d2")
+            time.sleep(0.5)
+            n = mgr.clear()
+            check(n >= 3 and mgr.list() == [], "clear: history emptied", str(n))
+            deadline = time.time() + 10
+            while time.time() < deadline and (pid_alive(d2["pid"])):
+                time.sleep(0.2)
+            check(not pid_alive(d2["pid"]), "clear: live download's process is gone")
         finally:
             mgr.close()
 

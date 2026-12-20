@@ -17,6 +17,12 @@ ways, either suffices:
 * the process group opening a listening TCP socket (generic fallback for any
   other server).
 
+``splash`` is the exception: it binds its socket without activating it and
+activates it only AFTER warm-up, so neither trigger above fires until warming
+has run. Its serve phase starts with ``Loading · <model>`` — printed once the
+model is installed (download done) and before weights or warm-up — so for
+splash commands that line is the stop point: download-only work, no warm-up.
+
 The model stays on disk; no server is left holding RAM or a port. The manager
 is plain threads (no asyncio) so the FastAPI dashboard routes and the CLI can
 share it synchronously. Logs go to ``<log_dir>/download-<id>.log``.
@@ -42,6 +48,14 @@ SERVER_READY_PATTERNS = (
     "Application startup complete",  # uvicorn/gunicorn startup banner
 )
 
+# splash binds its socket without activating it and activates it only after
+# warm-up, so SERVER_READY_PATTERNS and the socket fallback both fire too
+# late for it (warm-up would have run). Its serve phase opens with
+# "Loading · <model>" — printed once the model is installed (download done)
+# and before weights or warm-up — so for splash commands that line is the
+# stop point: download-only work, warm-up skipped.
+SPLASH_START_PATTERNS = ("Loading \u00b7 ",)
+
 # States a download can end in; anything else is live.
 TERMINAL_STATES = ("done", "failed", "downloaded", "stopped")
 
@@ -66,6 +80,15 @@ def derive_name(command: str) -> str:
 def _slug(name: str) -> str:
     s = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")
     return s[:48] or "dl"
+
+
+def _is_splash_command(command: str) -> bool:
+    """True when the command's argv[0] is the splash launcher."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return False
+    return bool(argv) and os.path.basename(argv[0]) == "splash"
 
 
 def _pid_group_has_listener(pgid: int) -> bool:
@@ -161,6 +184,9 @@ class DownloadManager:
                 "server_detected_at": None,
                 "stop_reason": None,
                 "log_size": 0,
+                # splash stops at its serve-phase start ("Loading ·"), the
+                # socket fallback and generic markers stay off for it.
+                "splash": _is_splash_command(command),
             }
             self._records[dl_id] = rec
         try:
@@ -194,6 +220,37 @@ class DownloadManager:
             rec["stopping_since"] = time.time()
         self._term_group(dl_id)
         return True
+
+    def remove(self, dl_id: str) -> bool:
+        """Drop a record from the history; a live download is stopped first.
+
+        The log file stays on disk — removing a record only hides it from the
+        list, it never deletes the command's output.
+        """
+        with self._lock:
+            rec = self._records.pop(dl_id, None)
+            if rec is None:
+                return False
+            live = rec["state"] in ("running", "stopping")
+            if live:
+                rec["state"] = "stopping"
+                rec["stop_reason"] = rec["stop_reason"] or "user"
+        if live:
+            self._term_group(dl_id)
+        return True
+
+    def clear(self) -> int:
+        """Drop every record (live downloads are stopped first). Returns count."""
+        with self._lock:
+            ids = list(self._records)
+            for i in ids:
+                rec = self._records.pop(i)
+                if rec["state"] in ("running", "stopping"):
+                    rec["state"] = "stopping"
+                    rec["stop_reason"] = rec["stop_reason"] or "user"
+        for i in ids:
+            self._term_group(i)
+        return len(ids)
 
     # ------------------------------------------------------------- internals
     def _term_group(self, dl_id: str, sig=signal.SIGTERM):
@@ -237,8 +294,11 @@ class DownloadManager:
                     tail = (tail + chunk)[-256:]
                     with self._lock:
                         live = rec["state"] == "running"
-                    if live and self._marker_hit(tail):
-                        self._begin_stop(dl_id, "server-ready marker")
+                    pats = SPLASH_START_PATTERNS if rec.get("splash") else SERVER_READY_PATTERNS
+                    if live and self._marker_hit(tail, pats):
+                        reason = ("serve-phase start (splash)" if rec.get("splash")
+                                  else "server-ready marker")
+                        self._begin_stop(dl_id, reason)
         except Exception:
             pass
         finally:
@@ -256,8 +316,8 @@ class DownloadManager:
                 rec["state"] = "done" if rc == 0 else "failed"
 
     @staticmethod
-    def _marker_hit(tail: bytes) -> bool:
-        for pat in SERVER_READY_PATTERNS:
+    def _marker_hit(tail: bytes, patterns=SERVER_READY_PATTERNS) -> bool:
+        for pat in patterns:
             if pat.encode("utf-8") in tail:
                 return True
         return False
@@ -268,7 +328,7 @@ class DownloadManager:
             now = time.time()
             with self._lock:
                 running = [(i, r["pid"]) for i, r in self._records.items()
-                           if r["state"] == "running" and r["pid"]]
+                           if r["state"] == "running" and r["pid"] and not r.get("splash")]
                 overdue = [(i, r["pid"]) for i, r in self._records.items()
                            if r["state"] == "stopping" and r["pid"]
                            and now - r.get("stopping_since", now) > STOP_GRACE_SECONDS]

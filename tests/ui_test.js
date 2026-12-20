@@ -159,6 +159,17 @@ function buildDom(data) {
           if (rec) { rec.state = "stopped"; rec.pid = null; }
           out = { ok: true, download: rec };
         }
+        else if (url === "/api/downloads/clear" && method === "POST") {
+          const removed = data.downloads.downloads.length;
+          data.downloads.downloads.length = 0;
+          out = { ok: true, removed };
+        }
+        else if (method === "POST" && /^\/api\/downloads\/[^/]+\/delete$/.test(url)) {
+          const id = url.split("/")[3];
+          const i = data.downloads.downloads.findIndex(x => x.id === id);
+          if (i >= 0) data.downloads.downloads.splice(i, 1);
+          out = { ok: i >= 0, id };
+        }
         else out = { ok: true };
         return { ok: true, status: 200, json: async () => out, text: async () => JSON.stringify(out) };
       };
@@ -963,6 +974,23 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const dlText = dDl.querySelector("#dlList").textContent;
   check("downloads: stopped row shows the stopped badge and no Stop button",
         /stopped/.test(dlText) && !dDl.querySelector('#dlList [data-dl-stop="dl-1"]'));
+  // history management: per-row trash icon (top-right) + Clear history
+  check("downloads: every row carries a trash icon",
+        dDl.querySelectorAll('#dlList [data-dl-del]').length >= 1);
+  check("downloads: Clear history button present", !!dDl.querySelector("#dlClear"));
+  const dlRowHdr = dDl.querySelector('#dlList [data-dl-del="dl-1"]').closest(".row");
+  check("downloads: trash icon sits at the row's top-right corner",
+        dlRowHdr.lastElementChild === dDl.querySelector('#dlList [data-dl-del="dl-1"]'));
+  dDl.querySelector('#dlList [data-dl-del="dl-2"]').click();
+  await sleep(250);
+  check("downloads: trash POSTs delete and drops the row",
+        DL.calls.some(c => c.url === "/api/downloads/dl-2/delete" && c.method === "POST")
+        && !dDl.querySelector('#dlList [data-dl-del="dl-2"]'));
+  dDl.querySelector("#dlClear").click();
+  await sleep(250);
+  check("downloads: Clear history POSTs clear and empties the list",
+        DL.calls.some(c => c.url === "/api/downloads/clear" && c.method === "POST")
+        && /No downloads yet/.test(dDl.querySelector("#dlList").textContent));
   domDl.window.close();
 
   console.log(`\nRESULT: ${passes} passed, ${failures} failed`);

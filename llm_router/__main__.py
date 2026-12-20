@@ -1588,6 +1588,12 @@ The command is stopped (SIGTERM to its process group) when EITHER fires:
   llama.cpp prints `listening on http://…` (uvicorn banners also count);
 - the process group opens a listening TCP socket (generic fallback).
 
+`splash` is the exception: it binds its socket without activating it and
+activates only after warm-up, so both triggers above fire too late for it.
+A splash command is stopped at the start of its serve phase — the `Loading ·
+<model>` line, printed once the model is installed (download done) and before
+weights or warm-up — so warm-up never runs for a download-only command.
+
 Commands that exit on their own (`hf download`) simply run to completion;
 their exit code decides success.
 
