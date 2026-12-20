@@ -75,6 +75,7 @@ dashboard:                   # defaults for `llm-router dashboard` (also editabl
 #   codex:
 #     enabled: false          # autostart this adapter when the router boots
 #     port: 8790              # the port the adapter listens on
+#                             # (omit to derive per instance: router.port + 3)
 #     listen: 0.0.0.0         # bind address (use 127.0.0.1 to keep it local-only)
 #     # config: codex.json    # adapter config file; omitted = the bundled default
 #     # Model masking — map the client-facing aliases the adapter serves onto the

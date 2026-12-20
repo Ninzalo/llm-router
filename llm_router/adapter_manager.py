@@ -35,7 +35,7 @@ import time
 
 import httpx
 
-from .config import AdapterSpec, RouterConfig, load_config
+from .config import ADAPTER_PORT_OFFSET, AdapterSpec, RouterConfig, load_config
 
 logger = logging.getLogger("llm_router.adapter_manager")
 
@@ -52,11 +52,14 @@ _ADAPTER_STARTUP_TIMEOUT = 30.0
 _ADAPTERS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adapters")
 
 # Adapters bundled with the router. Each key is the module name spawned as
-# `python -m llm_router.adapters.<name>`; the value carries the default port /
-# listen address used when the config's `adapters:` section does not override
-# them. These are the "available adapters" the dashboard and CLI list.
+# `python -m llm_router.adapters.<name>`; the value carries the default listen
+# address used when the config's `adapters:` section does not override it.
+# The default BIND PORT is not listed here: it is derived per router instance
+# (router.port + ADAPTER_PORT_OFFSET) so two instances on one host never fight
+# over the same adapter port. These are the "available adapters" the dashboard
+# and CLI list.
 BUILTIN_ADAPTERS: dict[str, dict] = {
-    "codex": {"port": 8790, "listen": "0.0.0.0"},
+    "codex": {"listen": "0.0.0.0"},
 }
 
 
@@ -73,13 +76,18 @@ def _bundled_config_path(name: str) -> str:
     return os.path.join(_ADAPTERS_DIR, f"{name}_config.json")
 
 
-def _default_spec(name: str) -> AdapterSpec:
-    """Default spec for a built-in adapter (enabled off; builtin port/listen)."""
+def _default_spec(name: str, router_port: int = 8787) -> AdapterSpec:
+    """Default spec for a built-in adapter (enabled off; per-instance port).
+
+    The default bind port is derived from the router's own port (see
+    ``ADAPTER_PORT_OFFSET``) so that multiple router instances on one host each
+    get their own adapter port instead of colliding on one built-in default.
+    """
     b = BUILTIN_ADAPTERS.get(name, {})
     return AdapterSpec(
         name=name,
         enabled=False,
-        port=int(b.get("port", 8790)),
+        port=router_port + ADAPTER_PORT_OFFSET,
         listen=str(b.get("listen", "0.0.0.0")),
         config=None,
     )
@@ -122,7 +130,7 @@ class AdapterManager:
         specs: dict[str, AdapterSpec] = {}
         for name in BUILTIN_ADAPTERS:
             if _module_exists(name):
-                specs[name] = _default_spec(name)
+                specs[name] = _default_spec(name, self.cfg.port)
         for name, spec in self.cfg.adapters.items():
             specs[name] = spec   # config overrides the built-in default
         return specs
@@ -151,6 +159,15 @@ class AdapterManager:
             p = spec.config
             return p if os.path.isabs(p) else os.path.join(self.cfg.base_dir or ".", p)
         return _bundled_config_path(spec.name)
+
+    def _adapter_log_path(self, name: str) -> str:
+        """Per-instance adapter log file.
+
+        Instances on one host commonly share ``log_dir`` (the Run Instance tab
+        copies it from the source config); a fixed ``adapter-<name>.log`` would
+        interleave every instance's adapter into the same file.
+        """
+        return os.path.join(self.cfg.log_dir, f"adapter-{name}-{self.cfg.port}.log")
 
     def _render_config(self, spec: AdapterSpec) -> str:
         """Config-file path for THIS launch of *spec*.
@@ -261,7 +278,7 @@ class AdapterManager:
             "--port", str(spec.port),
             "--upstream", self.cfg.public_base_url,
         ]
-        log_path = os.path.join(self.cfg.log_dir, f"adapter-{name}.log")
+        log_path = self._adapter_log_path(name)
         logf = open(log_path, "ab")
         logger.info("starting adapter '%s': %s", name, shlex.join(argv))
         proc = await asyncio.create_subprocess_exec(
@@ -280,7 +297,7 @@ class AdapterManager:
         logger.info("adapter '%s' spawned (pid %s), log %s", name, proc.pid, log_path)
 
     async def _wait_ready(self, name: str, spec: AdapterSpec) -> None:
-        log_path = os.path.join(self.cfg.log_dir, f"adapter-{name}.log")
+        log_path = self._adapter_log_path(name)
         deadline = time.monotonic() + _ADAPTER_STARTUP_TIMEOUT
         while time.monotonic() < deadline:
             if name in self.proc and self.proc[name].returncode is not None:
@@ -415,7 +432,7 @@ class AdapterManager:
                 "builtin": name in builtin,
                 "state": self.state.get(name),
                 "pid": proc.pid if proc is not None else None,
-                "log_path": os.path.join(self.cfg.log_dir, f"adapter-{name}.log"),
+                "log_path": self._adapter_log_path(name),
             })
         return {"adapters": out}
 

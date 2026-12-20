@@ -119,6 +119,14 @@ class DashboardConfig:
     browser: bool = True
 
 
+# When the config omits ``adapters.<name>.port``, the adapter's default bind
+# port is derived from the router's own port (router.port + this offset), so
+# that multiple router instances on one host do not all collide on the same
+# built-in default: 8787 -> 8790 (the historical default), 8788 -> 8791, ...
+# An explicit ``port:`` in the config always wins.
+ADAPTER_PORT_OFFSET = 3
+
+
 @dataclass
 class AdapterSpec:
     """A managed adapter process (e.g. the Codex app adapter).
@@ -263,7 +271,7 @@ def load_config(path: str) -> RouterConfig:
         if not isinstance(a, dict):
             raise ValueError(f"adapters.{aname} must be a mapping")
         try:
-            aport = int(a.get("port", 8790))
+            aport = int(a.get("port", int(r.get("port", 8787)) + ADAPTER_PORT_OFFSET))
         except (TypeError, ValueError):
             raise ValueError(f"adapters.{aname}.port must be an integer (got {a.get('port')!r})")
         if aport <= 0:

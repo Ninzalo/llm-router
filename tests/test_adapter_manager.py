@@ -162,7 +162,8 @@ def test_config_parse(tmp):
     p_d = os.path.join(tmp, "cfg_defaults.yaml")
     write_cfg(p_d, base_cfg({"codex": {}}))
     ad = load_config(p_d).adapters.get("codex")
-    check(ad is not None and ad.port == 8790, "config: adapter port defaults to 8790", str(ad))
+    check(ad is not None and ad.port == ROUTER_PORT + 3,
+          "config: adapter port defaults to router port + offset", str(ad))
     check(ad is not None and ad.listen == "0.0.0.0", "config: adapter listen defaults to 0.0.0.0", str(ad))
     check(ad is not None and ad.enabled is False, "config: adapter enabled defaults to False", str(ad))
 
@@ -357,7 +358,7 @@ async def test_lifecycle(tmp):
         check(c.get("managed") is True, "lifecycle: codex is router-managed (owned)", str(c))
         check(c.get("external") is False, "lifecycle: codex not external (we spawned it)", str(c))
         check(isinstance(c.get("pid"), int), "lifecycle: codex has a pid", str(c.get("pid")))
-        check(os.path.exists(os.path.join(tmp, "adapter-codex.log")), "lifecycle: adapter log written")
+        check(os.path.exists(am._adapter_log_path("codex")), "lifecycle: adapter log written")
 
         # --- stop: owned -> killed ---
         stopped = await am.stop("codex")
@@ -733,9 +734,55 @@ def test_sync_from_disk(tmp):
           "sync: unreadable config keeps the previous snapshot")
 
 
+def test_instance_port_derivation(tmp):
+    """Multiple router instances on one host must not share an adapter port.
+
+    The default adapter port is derived from the router's own port
+    (router.port + ADAPTER_PORT_OFFSET) in BOTH the config-override path and
+    the built-in registry path; an explicit ``port:`` always wins. Adapter log
+    files are per-instance too (shared log_dir would interleave them).
+    """
+    from llm_router.config import ADAPTER_PORT_OFFSET
+
+    other = ROUTER_PORT + 1
+    p = os.path.join(tmp, "cfg_instance.yaml")
+    d = base_cfg({"codex": {}})
+    d["router"]["port"] = other
+    write_cfg(p, d)
+    cfg = load_config(p)
+    check(cfg.adapters["codex"].port == other + ADAPTER_PORT_OFFSET,
+          "ports: config entry without port derives router port + offset",
+          str(cfg.adapters["codex"]))
+
+    # built-in registry path (no adapters section at all) derives too
+    p_none = os.path.join(tmp, "cfg_instance_none.yaml")
+    d2 = base_cfg(None)
+    d2["router"]["port"] = other
+    write_cfg(p_none, d2)
+    mgr = AdapterManager(load_config(p_none))
+    check(mgr.available_specs()["codex"].port == other + ADAPTER_PORT_OFFSET,
+          "ports: built-in spec without config derives router port + offset",
+          str(mgr.available_specs()["codex"]))
+
+    # explicit port still wins over the derived default
+    p_exp = os.path.join(tmp, "cfg_instance_explicit.yaml")
+    d3 = base_cfg({"codex": {"port": 19999}})
+    d3["router"]["port"] = other
+    write_cfg(p_exp, d3)
+    check(load_config(p_exp).adapters["codex"].port == 19999,
+          "ports: explicit port overrides the derived default")
+
+    # adapter logs are per-instance so a shared log_dir cannot interleave them
+    mgr2 = AdapterManager(cfg)
+    check(mgr2._adapter_log_path("codex").endswith(f"adapter-codex-{other}.log"),
+          "ports: adapter log file carries the router port",
+          mgr2._adapter_log_path("codex"))
+
+
 async def main():
     with tempfile.TemporaryDirectory(prefix="adapter_test_") as tmp:
         test_config_parse(tmp)
+        test_instance_port_derivation(tmp)
         test_set_adapter_enabled(tmp)
         test_set_adapter_options(tmp)
         test_mapping(tmp)

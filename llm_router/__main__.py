@@ -1596,7 +1596,8 @@ but never kills it.
   an older version — restart it (`llm-router stop && llm-router run`).
 - The dashboard's **Adapters** tab is the same controls (toggle + bind inputs).
 - Configure an adapter's port/listen/config under the config's `adapters:`
-  section (all optional; `codex` defaults to `0.0.0.0:8790`).
+  section (all optional; the default bind port is derived per router instance
+  as `router.port + 3`, e.g. 8790 on :8787, 8791 on :8788).
 """
 
 
