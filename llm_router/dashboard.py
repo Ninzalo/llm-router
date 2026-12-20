@@ -1126,14 +1126,16 @@ def build_dashboard_app() -> FastAPI:
         (persisted to the config) AND start/stop it on the running router.
 
         Mirrors the model stop-model proxy: write ``adapters.<name>`` with
-        set_adapter_options (atomic, validated, ``.bak`` kept), then proxy
-        ``POST /admin/adapters/<name>/start|stop`` to the instance. The optional
-        ``host``/``target_port`` are the ADAPTER's bind address (the ``port``
-        field is the router INSTANCE to manage); they are passed to the start
-        route so an owned adapter is restarted onto the new address. With no
-        running instance the config is still updated, so the adapter is picked
-        up on the next router boot. (A sync ``def`` so the blocking calls run in
-        a worker thread.)
+        set_adapter_options (atomic, validated, ``.bak`` kept) into the
+        SELECTED instance's own config (its ``serve`` command line carries
+        ``--config``; the dashboard's own config is only a fallback), then
+        proxy ``POST /admin/adapters/<name>/start|stop`` to the instance. The
+        optional ``host``/``target_port`` are the ADAPTER's bind address (the
+        ``port`` field is the router INSTANCE to manage); they are passed to
+        the start route so an owned adapter is restarted onto the new address.
+        With no running instance the config is still updated, so the adapter is
+        picked up on the next router boot. (A sync ``def`` so the blocking
+        calls run in a worker thread.)
         """
         if not isinstance(req, dict):
             return JSONResponse({"error": "json body required"}, 400)
@@ -1155,13 +1157,17 @@ def build_dashboard_app() -> FastAPI:
                 or target_port <= 0):
             return JSONResponse({"error": "target_port must be a positive integer"}, 400)
         listen = host.strip() if isinstance(host, str) else None
-        cfg_path = os.fspath(resolve_config())
+        # Persist to the SELECTED instance's own config (its `serve` command
+        # line carries --config); fall back to the dashboard's config when the
+        # instance is not running or was launched without one.
+        inst = next((i for i in _running_instances() if i["port"] == port), None)
+        cfg_path = os.fspath(inst["config"]) if inst and inst.get("config") \
+            else os.fspath(resolve_config())
         wres = set_adapter_options(cfg_path, name, enabled=enabled,
                                    listen=listen, port=target_port)
         if not wres.get("ok"):
             return JSONResponse({"error": wres.get("error"),
                                  "port": port, "name": name}, 500)
-        inst = next((i for i in _running_instances() if i["port"] == port), None)
         if inst is None:
             return JSONResponse({"ok": True, "port": port, "name": name,
                                  "enabled": enabled,

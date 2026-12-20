@@ -411,7 +411,7 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         # the router never kills a process it did not start.
         await adapters.shutdown()
 
-    app = FastAPI(title="llm-router", version="1.22.0", lifespan=lifespan,
+    app = FastAPI(title="llm-router", version="1.22.1", lifespan=lifespan,
                   docs_url=None, openapi_url=None, redoc_url=None)
 
     def _authed(request: Request) -> bool:

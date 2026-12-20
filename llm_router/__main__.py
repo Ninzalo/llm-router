@@ -869,10 +869,15 @@ def _running_instances() -> list:
                 continue
             port = int(pm.group(1))
             hm = re.search(r"--host[= ](\S+)", parts[1])
+            cm = re.search(r"--config[= ](\S+)", parts[1])
             rec = found.setdefault(port, {"port": port, "pid": pid, "host": "127.0.0.1", "sources": set()})
             rec["sources"].add("foreground")
             if hm:
                 rec["host"] = hm.group(1)
+            if cm:
+                # `serve` is launched with the config it runs on; dashboard
+                # writers must persist to THAT file, not their own config.
+                rec["config"] = cm.group(1)
     except Exception:
         pass
     return [found[k] for k in sorted(found)]
