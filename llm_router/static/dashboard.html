@@ -107,6 +107,7 @@
   input[type=checkbox]:checked::before{transform:translateX(18px)}
   input[type=checkbox]:focus-visible{box-shadow:0 0 0 3px rgba(52,199,89,.45)}
   #tab-download select, #tab-download input[type="text"], #tab-download input[type="number"]{height:36px;box-sizing:border-box}
+  #runForm select, #runForm input[type="number"]{height:36px;box-sizing:border-box}
   .fgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px}
   .model-card{border:1px solid var(--line);border-radius:9px;padding:12px;margin-bottom:12px;background:var(--bg)}
   .model-card h3{margin:0 0 10px;font-size:13px;display:flex;align-items:center;gap:8px}
@@ -1199,7 +1200,7 @@ function buildRunForm(){
   const sortedModels = [...models].sort((a,b)=>kindRank(a)-kindRank(b));
   const names = models.map(m=>m.name);
   f.innerHTML = `
-    <div class="row" style="margin-bottom:16px;align-items:flex-end">
+    <div class="row" style="margin-bottom:16px;align-items:flex-start">
       <div style="flex:0 1 200px;min-width:140px"><label class="field">Port</label><input type="number" id="runPort" placeholder="e.g. 18591"></div>
       <div style="flex:1;min-width:220px"><label class="field">Default / active model</label><select id="runDefault"></select></div>
       <div style="flex:0 0 auto"><label class="field">Preload default model</label>

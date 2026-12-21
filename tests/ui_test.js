@@ -799,6 +799,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const topRow = dR2.querySelector("#runPort").closest(".row");
   check("run: Port, Default and Preload are in one inline row",
     !!topRow && !!topRow.querySelector("#runDefault") && !!topRow.querySelector("#runPreload"));
+  check("run: top row is top-aligned so the Default label lines up with Port/Preload",
+    topRow.style.alignItems === "flex-start");
   const adapterRows = Array.from(dR2.querySelectorAll("#runAdapters tbody tr"));
   check("run: Adapters list rendered after the LLMs, with a toggle",
     !!dR2.querySelector("#runAdapters") && adapterRows.length === 1
