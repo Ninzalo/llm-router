@@ -103,6 +103,55 @@ def main():
         r = client.get("/api/models")
         check([m["repo_id"] for m in r.json()["models"]] == ["unsloth/Qwen3.8-27B-GGUF"],
               "GET /api/models reflects the deletion", str(r.json()))
+
+        # ---- shared-blob hub: blobs live in hub/blobs, repos hold symlinks.
+        # Deleting a repo must remove its exclusive blobs but keep blobs
+        # another repo still references (the old rmtree left them orphaned).
+        cache2 = tempfile.mkdtemp(prefix="installed-models-shared-")
+        try:
+            hub2 = os.path.join(cache2, "hub")
+            os.makedirs(os.path.join(hub2, "blobs"))
+
+            def _blob(sha, data):
+                p = os.path.join(hub2, "blobs", sha)
+                with open(p, "wb") as f:
+                    f.write(data)
+                return p
+
+            shared = _blob("aaa", b"S" * 1000)
+            only_one = _blob("bbb", b"1" * 500)
+
+            def _sym_repo(name, links):
+                d = os.path.join(hub2, name)
+                os.makedirs(os.path.join(d, "snapshots", "rev1"))
+                os.makedirs(os.path.join(d, "blobs"))
+                for lnk, tgt in links:
+                    os.symlink(tgt, os.path.join(d, lnk))
+                return d
+
+            _sym_repo("models--org--one", [("blobs/aaa", "../../blobs/aaa"),
+                                           ("snapshots/rev1/shared.bin", "../../../blobs/aaa"),
+                                           ("blobs/bbb", "../../blobs/bbb")])
+            _sym_repo("models--org--two", [("blobs/aaa", "../../blobs/aaa"),
+                                           ("snapshots/rev1/shared.bin", "../../../blobs/aaa")])
+            outside = os.path.join(cache2, "outside.bin")
+            with open(outside, "wb") as f:
+                f.write(b"keep")
+            os.symlink(outside, os.path.join(hub2, "models--org--one",
+                                             "snapshots", "rev1", "ext.bin"))
+            res = D.delete_installed_model("org/one", cache2)
+            check(res["ok"] is True and res["size_freed"] == 500,
+                  "shared-blob delete frees only the exclusive blob", str(res))
+            check(not os.path.exists(os.path.join(hub2, "models--org--one"))
+                  and os.path.exists(only_one) is False
+                  and os.path.exists(shared)
+                  and open(outside, "rb").read() == b"keep",
+                  "delete: repo + exclusive blob gone, shared blob + outside file kept")
+            res = D.delete_installed_model("org/two", cache2)
+            check(res["ok"] is True and not os.path.exists(shared),
+                  "delete: last referencer removes the shared blob", str(res))
+        finally:
+            shutil.rmtree(cache2, ignore_errors=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

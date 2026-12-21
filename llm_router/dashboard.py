@@ -601,6 +601,110 @@ def _dir_size(path: str) -> tuple[int, int]:
     return total, files
 
 
+def _is_within(path: str, root: str) -> bool:
+    """True if canonical `path` is `root` itself or inside it."""
+    return path == root or path.startswith(root + os.sep)
+
+
+def _symlink_targets(root: str) -> set[str]:
+    """Canonical paths of everything symlinked under `root` (files and dirs)."""
+    out: set[str] = set()
+    for r, dirs, names in os.walk(root, followlinks=False):
+        for n in names:
+            p = os.path.join(r, n)
+            if os.path.islink(p):
+                out.add(os.path.realpath(p))
+        for d in list(dirs):
+            p = os.path.join(r, d)
+            if os.path.islink(p):
+                out.add(os.path.realpath(p))
+                dirs.remove(d)  # do not descend into symlinked dirs
+    return out
+
+
+def _collect_real_files(root: str) -> dict[str, int]:
+    """``{realpath: size}`` for every regular file under `root`, following
+    symlinks, deduplicated by realpath (a blob linked from both `blobs/`
+    and `snapshots/` counts once)."""
+    out: dict[str, int] = {}
+    for r, _dirs, names in os.walk(root, followlinks=False):
+        for n in names:
+            p = os.path.join(r, n)
+            try:
+                if os.path.isfile(p):  # follows symlinks
+                    rp = os.path.realpath(p)
+                    if rp not in out:
+                        out[rp] = os.path.getsize(p)
+            except OSError:
+                pass
+    return out
+
+
+def delete_installed_model(repo_id: str, cache_dir: str | None = None) -> dict:
+    """Delete one installed model's cache entry, blobs included.
+
+    The HF hub keeps the real data in a *shared* ``hub/blobs/`` (and
+    sometimes shared snapshot dirs): a repo's ``blobs/*`` and
+    ``snapshots/*`` entries are symlinks into it, so a plain
+    ``shutil.rmtree`` on the ``models--org--repo`` dir only unlinks those
+    symlinks and the bytes survive. This first removes the repo tree,
+    then deletes every in-hub symlink target the repo pointed at that no
+    other repo (model or dataset) still references. Targets outside the
+    hub, and targets still referenced elsewhere, are never touched.
+
+    Raises ``ValueError`` for a malformed/unsafe id and
+    ``FileNotFoundError`` when the model is not installed.
+    """
+    target = _model_cache_path(repo_id, cache_dir)
+    if target is None:
+        raise ValueError(f"invalid repo_id {repo_id!r}")
+    if not os.path.isdir(target):
+        raise FileNotFoundError(f"model {repo_id} not installed")
+    hub_real = os.path.realpath(os.path.dirname(target))
+    target_real = os.path.realpath(target)
+
+    tree_files = _collect_real_files(target)  # sizes captured pre-deletion
+    candidates = {
+        rp for rp in _symlink_targets(target)
+        if _is_within(rp, hub_real) and not _is_within(rp, target_real)
+    }
+    candidate_files: dict[str, int] = {}
+    for rp in candidates:
+        if os.path.isdir(rp) and not os.path.islink(rp):
+            candidate_files.update(_collect_real_files(rp))
+    sizes = dict(tree_files); sizes.update(candidate_files)
+
+    shutil.rmtree(target)
+
+    # What still points at the orphaned targets?
+    referenced: set[str] = set()
+    try:
+        siblings = os.listdir(hub_real)
+    except OSError:
+        siblings = []
+    for entry in siblings:
+        if entry.startswith(("models--", "datasets--")):
+            p = os.path.join(hub_real, entry)
+            if os.path.isdir(p):
+                referenced |= _symlink_targets(p)
+
+    deleted = {rp for rp in tree_files if _is_within(rp, target_real)}
+    for rp in sorted(candidates):
+        if rp in referenced or not os.path.lexists(rp):
+            continue
+        if os.path.isdir(rp) and not os.path.islink(rp):
+            deleted.update(q for q in candidate_files if _is_within(q, rp))
+            shutil.rmtree(rp, ignore_errors=True)
+        else:
+            deleted.add(rp)
+            try:
+                os.unlink(rp)
+            except OSError:
+                pass
+    return {"ok": True, "repo_id": repo_id,
+            "size_freed": sum(sizes.get(rp, 0) for rp in deleted)}
+
+
 def list_installed_models(cache_dir: str | None = None) -> list[dict]:
     """All model repos present in the HF cache hub.
 
@@ -1549,13 +1653,12 @@ def build_dashboard_app() -> FastAPI:
         if target is None:
             return JSONResponse({"error": f"invalid repo_id {req['repo_id']!r}"},
                                 status_code=400)
-        if not os.path.isdir(target):
-            return JSONResponse({"error": f"model {req['repo_id']} not installed"},
-                                status_code=404)
-        size, _files = _dir_size(target)
-        shutil.rmtree(target)
-        return JSONResponse({"ok": True, "repo_id": req["repo_id"],
-                             "size_freed": size})
+        try:
+            return JSONResponse(delete_installed_model(req["repo_id"]))
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        except FileNotFoundError as e:
+            return JSONResponse({"error": str(e)}, status_code=404)
 
     @app.get("/api/downloads/{dl_id}/log")
     def api_downloads_log(dl_id: str, nbytes: int = 16384):
