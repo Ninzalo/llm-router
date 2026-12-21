@@ -411,7 +411,7 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         # the router never kills a process it did not start.
         await adapters.shutdown()
 
-    app = FastAPI(title="llm-router", version="1.25.0", lifespan=lifespan,
+    app = FastAPI(title="llm-router", version="1.25.1", lifespan=lifespan,
                   docs_url=None, openapi_url=None, redoc_url=None)
 
     def _authed(request: Request) -> bool:
@@ -518,6 +518,8 @@ def build_app(cfg: RouterConfig) -> FastAPI:
             data = await request.json()
         except Exception:
             return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        if not isinstance(data, dict):
+            return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
         name = data.get("model") or data.get("name")
         if name not in mgr.specs:
             return JSONResponse(
@@ -728,7 +730,11 @@ def build_app(cfg: RouterConfig) -> FastAPI:
         else:
             target = cfg.default_model
         try:
-            await mgr.ensure_active(target)
+            # ensure_active returns the model actually serving on the port —
+            # when a port is shared with a different external backend,
+            # forwarding as the *requested* name would rewrite the body to
+            # the wrong upstream_model.
+            target = await mgr.ensure_active(target)
         except ModelNotReady as e:
             return JSONResponse({"error": str(e), "model": target}, status_code=503)
         return await _forward(mgr, request, target)

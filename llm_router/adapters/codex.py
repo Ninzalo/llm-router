@@ -512,7 +512,10 @@ def _responses_to_chat(body, items, upstream_name, nudge=None):
     if tools:
         chat["tools"] = tools
     tc = body.get("tool_choice")
-    if tc is not None and tc != "auto":
+    if isinstance(tc, dict) and tc.get("type") == "function" and tc.get("name"):
+        # Responses shape {type, name} -> chat shape nested under "function"
+        chat["tool_choice"] = {"type": "function", "function": {"name": tc["name"]}}
+    elif tc is not None and tc != "auto":
         chat["tool_choice"] = tc
     for key in ("temperature", "top_p", "stop"):
         if body.get(key) is not None:
@@ -532,15 +535,17 @@ def _map_usage(u):
     inp = u.get("prompt_tokens") or u.get("input_tokens") or 0
     out = u.get("completion_tokens") or u.get("output_tokens") or 0
     tot = u.get("total_tokens") or (inp + out)
+    def _safe_details(d):
+        return d if isinstance(d, dict) else {}
     return {
         "input_tokens": inp,
         "output_tokens": out,
         "total_tokens": tot,
         "input_tokens_details": {
-            "cached_tokens": (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
+            "cached_tokens": _safe_details(u.get("prompt_tokens_details")).get("cached_tokens") or 0,
         },
         "output_tokens_details": {
-            "reasoning_tokens": (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0,
+            "reasoning_tokens": _safe_details(u.get("completion_tokens_details")).get("reasoning_tokens") or 0,
         },
     }
 
@@ -1291,7 +1296,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(502, "upstream unreachable: %s" % e,
                                "server_error", "upstream_error")
         data = resp.read()
-        data = _rewrite_model_field(data, alias or "")
+        if alias:  # no alias (model-less request): keep the upstream's echo
+            data = _rewrite_model_field(data, alias)
         self._send(_status_of(resp), data, content_type="application/json")
         LOG.info("POST /embeddings model=%s %.2fs", name, time.time() - t0)
 

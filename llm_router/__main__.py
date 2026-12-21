@@ -776,11 +776,20 @@ def cmd_stop(args) -> int:
             except Exception:
                 pass
 
+    # Only drop pidfiles belonging to instances actually stopped (or stale
+    # ones when stopping unscoped) — a scoped `stop --port N` must not wipe
+    # the daemon source of other, still-running instances.
+    stopped = set(pids)
     for pf in _state_dir().glob("router-*.pid"):
         try:
-            pf.unlink()
+            recorded = int(pf.read_text().strip())
         except Exception:
-            pass
+            recorded = None
+        if recorded in stopped or (port is None and (recorded is None or not _pid_alive(recorded))):
+            try:
+                pf.unlink()
+            except Exception:
+                pass
 
     print(f"stopped {len(pids)} llm-router instance(s)")
     if pids:
@@ -1051,7 +1060,7 @@ def cmd_stop_model(args) -> int:
     except Exception as e:
         _err(f"config error: {e}")
         return 2
-    code, data = _admin(base, f"/admin/models/{args.model}/stop", "POST")
+    code, data = _admin(base, f"/admin/models/{quote(args.model, safe='')}/stop", "POST")
     if code is None:
         _err(f"cannot reach router at {base}: {data}")
         return 3
@@ -1102,6 +1111,15 @@ def cmd_download(args) -> int:
             time.sleep(0.3)
     except KeyboardInterrupt:
         mgr.stop(rec["id"])
+        # Wait for the stop to actually finish (grace + SIGKILL escalation
+        # runs in the poller) before closing it — otherwise a process that
+        # ignores SIGTERM would never get the SIGKILL.
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            cur = mgr.get(rec["id"])
+            if cur is None or cur["state"] in TERMINAL_STATES:
+                break
+            time.sleep(0.2)
         print("\nstopped (interrupted)")
         mgr.close()
         return 130
@@ -1840,10 +1858,18 @@ def cmd_dashboard_stop(args) -> int:
             print(f"sent SIGKILL to dashboard pid {pid}")
         except ProcessLookupError:
             pass
+    # Only drop the shared pidfile when it names a dashboard we just
+    # stopped (or is stale on an unscoped stop) — a scoped stop must not
+    # wipe the pidfile of a still-running dashboard on another port.
     try:
-        _dash_pidfile().unlink()
+        recorded = int(_dash_pidfile().read_text().strip())
     except Exception:
-        pass
+        recorded = None
+    if recorded in set(pids) or (getattr(args, "port", None) is None and (recorded is None or not _pid_alive(recorded))):
+        try:
+            _dash_pidfile().unlink()
+        except Exception:
+            pass
     print("dashboard stopped")
     return 0
 

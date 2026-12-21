@@ -281,14 +281,24 @@ class AdapterManager:
         log_path = self._adapter_log_path(name)
         logf = open(log_path, "ab")
         logger.info("starting adapter '%s': %s", name, shlex.join(argv))
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdout=logf,
-            stderr=asyncio.subprocess.STDOUT,
-            stdin=asyncio.subprocess.DEVNULL,
-            start_new_session=True,  # own process group so we can kill the whole tree
-            cwd=(self.cfg.base_dir or None),
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=logf,
+                stderr=asyncio.subprocess.STDOUT,
+                stdin=asyncio.subprocess.DEVNULL,
+                start_new_session=True,  # own process group so we can kill the whole tree
+                cwd=(self.cfg.base_dir or None),
+            )
+        except Exception:
+            logf.close()  # don't leak the fd on a failed spawn
+            raise
+        prev_log = self.log_fds.get(name)
+        if prev_log is not None and prev_log is not logf:
+            try:
+                prev_log.close()
+            except Exception:
+                pass
         self.proc[name] = proc
         self.owned.add(name)
         self.external.discard(name)

@@ -258,6 +258,35 @@ def main():
             while time.time() < deadline and (pid_alive(d2["pid"])):
                 time.sleep(0.2)
             check(not pid_alive(d2["pid"]), "clear: live download's process is gone")
+
+            # ---- _pump with an already-removed record: drains + reaps, no KeyError
+            proc = subprocess.Popen([PY, "-c", "print('x'); import time; time.sleep(0.3)"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+            try:
+                mgr._pump("dl-removed", proc)
+                check(proc.poll() is not None,
+                      "_pump: removed record -> process reaped, no crash")
+            except Exception as e:
+                check(False, "_pump: removed record -> process reaped, no crash", repr(e))
+            check("dl-removed" not in mgr._procs, "_pump: removed record leaves no _procs entry")
+
+            # ---- _procs entry is cleaned up once a download finishes
+            d3 = mgr.start(f"{PY} -c 'print(2)'")
+            wait_state(mgr, d3["id"], TERMINAL_STATES)
+            check(d3["id"] not in mgr._procs, "_procs: entry dropped when download finishes")
+
+            # ---- clear() must not signal finished downloads (recycled pid risk)
+            keeper = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True,
+                                      stdout=subprocess.DEVNULL)
+            mgr._procs["finished"] = keeper
+            mgr._records["finished"] = {"id": "finished", "state": "done", "pid": keeper.pid}
+            try:
+                mgr.clear()
+                check(pid_alive(keeper.pid), "clear: finished download's process untouched")
+            finally:
+                keeper.kill()
+                keeper.wait()
         finally:
             mgr.close()
 

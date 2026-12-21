@@ -76,6 +76,15 @@ jobs:
       - name: Update CLI (fake local origin, hermetic)
         run: python tests/test_update_cli.py
 
+      - name: Model downloads (DownloadManager + CLI surface)
+        run: python tests/test_download.py
+
+      - name: Config nulls + Codex adapter units
+        run: python tests/test_config_codex_units.py
+
+      - name: Stop pidfile scoping (scoped stop keeps other pidfiles)
+        run: python tests/test_stop_pidfiles.py
+
       - name: Stop during model startup
         run: bash tests/test_stop_startup.sh
 

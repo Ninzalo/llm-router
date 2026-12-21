@@ -1229,6 +1229,10 @@ function collectStructured(){
     router[k]=v;
   });
   ['startup_timeout','health_interval','shutdown_grace'].forEach(k=>{ if(router[k]===null) delete router[k]; });
+  // Cleared text/numeric fields are null here; drop them so the saved YAML
+  // omits the key (load_config then applies its default) instead of writing
+  // an explicit null. Checkboxes are booleans, never null.
+  Object.keys(router).forEach(k=>{ if(router[k]===null) delete router[k]; });
   const models=[];
   $$('.model-card').forEach(card=>{
     const m={};
@@ -1248,6 +1252,11 @@ function collectStructured(){
       m[k]=v;
     });
     ['startup_timeout','context_length','idle_stop_seconds'].forEach(k=>{ if(m[k]===null) delete m[k]; });
+    // Cleared optional text fields (upstream_model, health_path) are null;
+    // drop them so load_config applies defaults instead of writing null.
+    // name/command stay: an empty required field must surface as a
+    // validation error on save, not silently vanish.
+    ['upstream_model','health_path'].forEach(k=>{ if(m[k]===null) delete m[k]; });
     const envTa=card.querySelector('[data-mf=env]');
     const env={}; if(envTa) envTa.value.split('\n').forEach(line=>{ const i=line.indexOf('='); if(i>0) env[line.slice(0,i).trim()]=line.slice(i+1).trim(); });
     m.env=env;
@@ -1262,6 +1271,7 @@ function collectStructured(){
     dashboard[k]=v;
   });
   if(dashboard.port===null) delete dashboard.port;
+  if(dashboard.host===null) delete dashboard.host;
   return {router,models,dashboard};
 }
 $('#addModelBtn').addEventListener('click',()=>{

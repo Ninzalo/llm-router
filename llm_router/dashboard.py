@@ -874,7 +874,12 @@ def build_dashboard_app() -> FastAPI:
 
     @app.put("/api/config")
     async def api_save_config(request: Request):
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "body must be a JSON object"}, status_code=400)
         router = body.get("router", {}) or {}
         models = body.get("models", []) or []
         dashboard = body.get("dashboard")  # None => keep the existing section
@@ -882,7 +887,12 @@ def build_dashboard_app() -> FastAPI:
 
     @app.put("/api/config/raw")
     async def api_save_config_raw(request: Request):
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict) or not isinstance(body.get("raw", ""), str):
+            return JSONResponse({"ok": False, "error": "body must be a JSON object with a 'raw' string"}, status_code=400)
         text = body.get("raw", "")
         return await asyncio.to_thread(_save_raw, text)
 
@@ -923,7 +933,12 @@ def build_dashboard_app() -> FastAPI:
 
     @app.post("/api/run-instance")
     async def api_run_instance(request: Request):
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "body must be a JSON object"}, status_code=400)
         try:
             port = int(body.get("port") or 0)
         except (TypeError, ValueError):
@@ -1403,21 +1418,6 @@ def build_dashboard_app() -> FastAPI:
                 await asyncio.sleep(0.4)
 
         return StreamingResponse(gen(), media_type="text/plain; charset=utf-8")
-
-    @app.get("/health")
-    async def health():
-        return {"status": "ok", "service": "llm-router-dashboard", "version": __version__}
-
-    _STATIC_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "dashboard.html")
-
-    @app.get("/")
-    async def index():
-        """Serve the single-page dashboard UI."""
-        try:
-            with open(_STATIC_HTML, "r", encoding="utf-8") as f:
-                return HTMLResponse(f.read())
-        except Exception as e:  # pragma: no cover
-            return JSONResponse({"error": f"dashboard UI missing: {e}"}, status_code=500)
 
     return app
 

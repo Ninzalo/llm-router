@@ -75,11 +75,29 @@ jobs:
       - name: Dashboard Ctrl-C shutdown
         run: python tests/dash_ctrlc.py
 
+      - name: Dashboard restart CLI (scoped stop + detached start)
+        run: python tests/test_dashboard_restart.py
+
+      - name: Update CLI (fake local origin, hermetic)
+        run: python tests/test_update_cli.py
+
+      - name: Model downloads (DownloadManager + CLI surface)
+        run: python tests/test_download.py
+
+      - name: Config nulls + Codex adapter units
+        run: python tests/test_config_codex_units.py
+
+      - name: Stop pidfile scoping (scoped stop keeps other pidfiles)
+        run: python tests/test_stop_pidfiles.py
+
       - name: Stop during model startup
         run: bash tests/test_stop_startup.sh
 
       - name: Stop stops watcher tailers
         run: bash tests/test_stop_watchers.sh
+
+      - name: Stop is port-scoped (never touches other instances)
+        run: bash tests/test_stop_scoped.sh
 
       - name: No stray test ports left behind
         run: python tests/check_stray_ports.py

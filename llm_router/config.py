@@ -251,13 +251,13 @@ def load_config(path: str) -> RouterConfig:
     if not isinstance(d, dict):
         raise ValueError("config 'dashboard' section must be a mapping")
     try:
-        dash_port = int(d.get("port", 8799))
+        dash_port = int(d.get("port") if d.get("port") is not None else 8799)
     except (TypeError, ValueError):
         raise ValueError(f"config dashboard.port must be an integer (got {d.get('port')!r})")
     if dash_port <= 0:
         raise ValueError("config dashboard.port must be a positive integer")
     dash_cfg = DashboardConfig(
-        host=str(d.get("host", "127.0.0.1")),
+        host=str(d.get("host") or "127.0.0.1"),
         port=dash_port,
         browser=bool(d.get("browser", True)),
     )
@@ -271,7 +271,8 @@ def load_config(path: str) -> RouterConfig:
         if not isinstance(a, dict):
             raise ValueError(f"adapters.{aname} must be a mapping")
         try:
-            aport = int(a.get("port", int(r.get("port", 8787)) + ADAPTER_PORT_OFFSET))
+            aport = int(a.get("port") if a.get("port") is not None
+                        else (int(r.get("port") or 8787) + ADAPTER_PORT_OFFSET))
         except (TypeError, ValueError):
             raise ValueError(f"adapters.{aname}.port must be an integer (got {a.get('port')!r})")
         if aport <= 0:
@@ -285,21 +286,21 @@ def load_config(path: str) -> RouterConfig:
             name=str(aname),
             enabled=bool(a.get("enabled", False)),
             port=aport,
-            listen=str(a.get("listen", "0.0.0.0")),
+            listen=str(a.get("listen") or "0.0.0.0"),
             config=(str(a["config"]) if a.get("config") else None),
             models=(dict(models_raw) if isinstance(models_raw, dict) else None),
             default_model=(str(a["default_model"]) if a.get("default_model") else None),
         )
 
     cfg = RouterConfig(
-        host=str(r.get("host", "127.0.0.1")),
-        port=int(r.get("port", 8787)),
+        host=str(r.get("host") or "127.0.0.1"),
+        port=int(r.get("port") if r.get("port") is not None else 8787),
         api_key=str(r.get("api_key", "") or ""),
         default_model=r.get("default_model"),
         startup_timeout=float(r.get("startup_timeout", 600.0)),
         health_interval=float(r.get("health_interval", 1.0)),
-        health_path=str(r.get("health_path", "/health")),
-        log_dir=str(r.get("log_dir", "./logs")),
+        health_path=str(r.get("health_path") or "/health"),
+        log_dir=str(r.get("log_dir") or "./logs"),
         keep_inactive_stopped=bool(r.get("keep_inactive_stopped", True)),
         preload=bool(r.get("preload", True)),
         shutdown_grace=float(r.get("shutdown_grace", 10.0)),

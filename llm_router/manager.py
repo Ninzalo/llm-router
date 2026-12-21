@@ -491,15 +491,25 @@ class ModelManager:
         log_path = os.path.join(self.cfg.log_dir, safe_filename(name) + ".log")
         logf = open(log_path, "ab")
         logger.info("starting model '%s': %s", name, spec.command)
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            env=env,
-            stdout=logf,
-            stderr=asyncio.subprocess.STDOUT,
-            stdin=asyncio.subprocess.DEVNULL,
-            start_new_session=True,  # own process group so we can kill the whole tree
-            cwd=(self.cfg.base_dir or None),  # resolve relative commands next to the config
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                env=env,
+                stdout=logf,
+                stderr=asyncio.subprocess.STDOUT,
+                stdin=asyncio.subprocess.DEVNULL,
+                start_new_session=True,  # own process group so we can kill the whole tree
+                cwd=(self.cfg.base_dir or None),  # resolve relative commands next to the config
+            )
+        except Exception:
+            logf.close()  # don't leak the fd on a failed spawn
+            raise
+        prev_log = self.log_fds.get(name)
+        if prev_log is not None and prev_log is not logf:
+            try:
+                prev_log.close()
+            except Exception:
+                pass
         self.proc[name] = proc
         self.owned.add(name)
         self.external.discard(name)

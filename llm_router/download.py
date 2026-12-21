@@ -231,32 +231,39 @@ class DownloadManager:
             rec = self._records.pop(dl_id, None)
             if rec is None:
                 return False
+            proc = self._procs.pop(dl_id, None)
             live = rec["state"] in ("running", "stopping")
             if live:
                 rec["state"] = "stopping"
                 rec["stop_reason"] = rec["stop_reason"] or "user"
-        if live:
-            self._term_group(dl_id)
+        if live and proc is not None:
+            self._term_proc(proc)
         return True
 
     def clear(self) -> int:
         """Drop every record (live downloads are stopped first). Returns count."""
         with self._lock:
-            ids = list(self._records)
-            for i in ids:
+            total = len(self._records)
+            live: list[str] = []
+            for i in list(self._records):
                 rec = self._records.pop(i)
                 if rec["state"] in ("running", "stopping"):
                     rec["state"] = "stopping"
                     rec["stop_reason"] = rec["stop_reason"] or "user"
-        for i in ids:
+                    live.append(i)
+        # Only signal live ones: a finished download's pid may have been
+        # recycled as another process's group leader by now.
+        for i in live:
             self._term_group(i)
-        return len(ids)
+        return total
 
     # ------------------------------------------------------------- internals
     def _term_group(self, dl_id: str, sig=signal.SIGTERM):
         proc = self._procs.get(dl_id)
-        if proc is None:
-            return
+        if proc is not None:
+            self._term_proc(proc, sig)
+
+    def _term_proc(self, proc: subprocess.Popen, sig=signal.SIGTERM):
         # Signal the whole group unconditionally: the leader may already be
         # dead (a zombie awaiting reap) while descendants spawned after the
         # first signal still hold the pipe and run. Gating on proc.poll()
@@ -281,7 +288,24 @@ class DownloadManager:
 
     def _pump(self, dl_id: str, proc: subprocess.Popen):
         """Copy the command's output to the log file; watch for markers."""
-        rec = self._records[dl_id]
+        # The record may already have been removed (delete/clear raced the
+        # pump thread starting): drain + reap the process so it is never
+        # left unsupervised, just without a record to update.
+        rec = self._records.get(dl_id)
+        if rec is None:
+            try:
+                while os.read(proc.stdout.fileno(), 4096):
+                    pass
+            except Exception:
+                pass
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            proc.wait()
+            with self._lock:
+                self._procs.pop(dl_id, None)
+            return
         tail = b""
         try:
             with open(rec["log_path"], "wb") as fh:
@@ -313,6 +337,10 @@ class DownloadManager:
                 pass
         rc = proc.wait()
         with self._lock:
+            self._procs.pop(dl_id, None)
+            if dl_id not in self._records:
+                return
+            rec = self._records[dl_id]
             rec["exit_code"] = rc
             rec["ended_at"] = time.time()
             if rec["state"] == "stopping":
