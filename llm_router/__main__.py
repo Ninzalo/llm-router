@@ -1084,6 +1084,11 @@ def cmd_download(args) -> int:
     log_dir = (getattr(cfg, "log_dir", None) if cfg else None) or os.path.join(
         os.path.expanduser("~"), ".config", "llm-router", "downloads")
     mgr = DownloadManager(log_dir)
+    from .download import validate_download_command
+    v = validate_download_command(args.command)
+    if not v["ok"]:
+        print(f"error: {v['error']}", file=sys.stderr)
+        return 2
     try:
         rec = mgr.start(args.command, name=args.name)
     except ValueError as e:

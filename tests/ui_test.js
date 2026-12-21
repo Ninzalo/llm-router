@@ -119,6 +119,7 @@ function buildDom(data) {
       window.AbortController = AbortController;
       let adapterPhase = null; // 0 = first GET after a toggle serves a transient state
       let adapterDir = true;   // direction of the last toggle POST
+      let dlSeq = 1;           // next synthetic download id (dl-2, dl-3, ...)
       window.fetch = async (url, opts) => {
         const method = (opts && opts.method) || "GET";
         let body;
@@ -172,10 +173,26 @@ function buildDom(data) {
         }
         else if (String(url).startsWith("/api/downloads/") && String(url).includes("/log")) out = { ok: true, id: "dl-1", text: "fetching 45% …", size: 17 };
         else if (url === "/api/downloads" && method === "GET") out = data.downloads;
+        else if (url === "/api/downloads/engines") out = { ok: true, engines: [
+          { name: "splash", label: "splash", binary: "splash", installed: true },
+          { name: "llama", label: "llama.cpp", binary: "llama", installed: false },
+          { name: "hf", label: "hf", binary: "hf", installed: true }
+        ] };
+        else if (String(url).startsWith("/api/downloads/preview?")) {
+          const q = new URLSearchParams(String(url).split("?")[1]);
+          const engine = q.get("engine") || "", model = q.get("model") || "",
+                host = q.get("host") || "127.0.0.1", port = q.get("port");
+          if (!model) out = { ok: false, command: null, error: "model name is required" };
+          else if (engine === "hf") out = { ok: true, command: "hf download " + model.replace(/^hf:\/\//, "").split(":")[0], engine, port: null, error: null };
+          else if (!["splash", "llama"].includes(engine) || !port) out = { ok: false, command: null, error: "bad preview" };
+          else if (port === "18590") out = { ok: false, command: (engine === "splash" ? "splash serve --model " + model : "llama serve -hf " + model) + " --host " + host + " --port " + port, engine, port: Number(port), error: "port " + port + " is already in use" };
+          else out = { ok: true, command: (engine === "splash" ? "splash serve --model " + model : "llama serve -hf " + model) + " --host " + host + " --port " + port, engine, port: Number(port), error: null };
+        }
         else if (url === "/api/downloads" && method === "POST") {
-          const rec = { id: "dl-2", name: (body || {}).name || "new-download",
+          const nid = "dl-" + (++dlSeq);
+          const rec = { id: nid, name: (body || {}).name || "new-download",
             command: (body || {}).command, state: "running", exit_code: null,
-            pid: 5555, log_path: "/tmp/logs/download-dl-2.log" };
+            pid: 5555, log_path: "/tmp/logs/download-" + nid + ".log" };
           data.downloads.downloads.unshift(rec);
           out = { ok: true, download: rec };
         }
@@ -1169,6 +1186,46 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("downloads: new row rendered in the list",
         /qwen4/.test(dDl.querySelector("#dlList").textContent)
         && !!dDl.querySelector('#dlList [data-dl-stop="dl-2"]'));
+  // Constructor: engine selector shows installed state, model builds a preview
+  // with explicit host/port, and Start POSTs engine+model (no command field).
+  check("downloads: engine selector lists splash/llama.cpp/hf with install state",
+        dDl.querySelectorAll("#dlEngine option").length === 3
+        && /not installed/.test([...dDl.querySelectorAll("#dlEngine option")].find(o => o.value === "llama").textContent));
+  check("downloads: first installed engine preselected", dDl.querySelector("#dlEngine").value === "splash");
+  dDl.querySelector("#dlModel").value = "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M";
+  dDl.querySelector("#dlModel").dispatchEvent(new wDl.Event("input", {bubbles: true}));
+  await sleep(200);
+  check("downloads: preview builds a splash command with explicit host+port",
+        dDl.querySelector("#dlPreview").textContent
+          === "splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M --host 127.0.0.1 --port 18080",
+        dDl.querySelector("#dlPreview").textContent);
+  // busy port: preview warns, and Start surfaces the server's 409 via the stub
+  dDl.querySelector("#dlPort").value = "18590";
+  dDl.querySelector("#dlPort").dispatchEvent(new wDl.Event("input", {bubbles: true}));
+  await sleep(200);
+  check("downloads: busy port flagged in the preview error",
+        /port 18590 is already in use/.test(dDl.querySelector("#dlPreviewErr").textContent),
+        dDl.querySelector("#dlPreviewErr").textContent);
+  dDl.querySelector("#dlPort").value = "18080";
+  dDl.querySelector("#dlPort").dispatchEvent(new wDl.Event("input", {bubbles: true}));
+  dDl.querySelector("#dlStart").click();
+  await sleep(250);
+  check("downloads: constructor Start POSTs engine+model+host+port (no command)",
+        DL.calls.some(c => c.url === "/api/downloads" && c.method === "POST"
+          && c.body && c.body.engine === "splash"
+          && c.body.model === "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M"
+          && c.body.host === "127.0.0.1" && c.body.port === 18080
+          && !("command" in c.body)),
+        JSON.stringify(DL.calls.filter(c => c.url === "/api/downloads").pop()));
+  // hf has no host/port step: inputs disable, preview is a bare hf download
+  dDl.querySelector("#dlEngine").value = "hf";
+  dDl.querySelector("#dlModel").value = "org/repo:Q4_K_M";
+  dDl.querySelector("#dlEngine").dispatchEvent(new wDl.Event("change", {bubbles: true}));
+  await sleep(200);
+  check("downloads: hf disables host/port and previews 'hf download org/repo'",
+        dDl.querySelector("#dlHost").disabled && dDl.querySelector("#dlPort").disabled
+        && dDl.querySelector("#dlPreview").textContent === "hf download org/repo",
+        dDl.querySelector("#dlPreview").textContent);
   // log viewer: clicking Log shows the tail pre with the command's output
   dDl.querySelector('#dlList [data-dl-log="dl-1"]').click();
   await sleep(200);
@@ -1194,11 +1251,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const dlRowHdr = dDl.querySelector('#dlList [data-dl-del="dl-1"]').closest(".row");
   check("downloads: trash icon sits at the row's top-right corner",
         dlRowHdr.lastElementChild === dDl.querySelector('#dlList [data-dl-del="dl-1"]'));
-  dDl.querySelector('#dlList [data-dl-del="dl-2"]').click();
+  dDl.querySelector('#dlList [data-dl-del="dl-3"]').click();
   await sleep(250);
   check("downloads: trash POSTs delete and drops the row",
-        DL.calls.some(c => c.url === "/api/downloads/dl-2/delete" && c.method === "POST")
-        && !dDl.querySelector('#dlList [data-dl-del="dl-2"]'));
+        DL.calls.some(c => c.url === "/api/downloads/dl-3/delete" && c.method === "POST")
+        && !dDl.querySelector('#dlList [data-dl-del="dl-3"]'));
   dDl.querySelector("#dlClear").click();
   await sleep(250);
   check("downloads: Clear history POSTs clear and empties the list",

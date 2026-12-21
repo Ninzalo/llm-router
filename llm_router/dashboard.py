@@ -1431,15 +1431,62 @@ def build_dashboard_app() -> FastAPI:
     def api_downloads():
         return JSONResponse({"ok": True, "downloads": _downloads_mgr().list()})
 
+    @app.get("/api/downloads/engines")
+    def api_download_engines():
+        """Supported download engines + whether each binary is installed."""
+        from .download import installed_engines
+        return JSONResponse({"ok": True, "engines": installed_engines()})
+
+    @app.get("/api/downloads/preview")
+    def api_download_preview(engine: str = "", model: str = "", host: str = "127.0.0.1",
+                             port: str = ""):
+        """Build (and safety-check) a constructor command without starting it.
+
+        Used by the Download tab's live preview. Returns the built command
+        plus any validation error (unsupported engine, binary missing,
+        explicit port already in use) so the UI can warn before Start.
+        """
+        from .download import build_download_command, validate_download_command
+        try:
+            p = int(port) if str(port).strip() else None
+        except ValueError:
+            return JSONResponse({"ok": False, "command": None, "error": f"invalid port {port!r}"})
+        try:
+            command = build_download_command(engine, model, host=host, port=p)
+        except ValueError as e:
+            return JSONResponse({"ok": False, "command": None, "error": str(e)})
+        v = validate_download_command(command)
+        return JSONResponse({"ok": v["ok"], "command": command,
+                             "engine": v["engine"], "port": v["port"], "error": v["error"]})
+
     @app.post("/api/downloads")
     def api_downloads_start(req: dict):
-        """Start a download: ``{"command": "...", "name": optional}``."""
+        """Start a download.
+
+        Either an explicit command — ``{"command": "...", "name": optional}``
+        — or a constructor selection — ``{"engine", "model", "host",
+        "port", "name"}`` — which is built into a command first. Both go
+        through the engine/port safety check; a refusal is a 409.
+        """
+        from .download import build_download_command, validate_download_command
         if not isinstance(req, dict):
             return JSONResponse({"error": "json body required"}, status_code=400)
         command = req.get("command")
-        if not isinstance(command, str) or not command.strip():
-            return JSONResponse({"error": "command (non-empty str) required"},
+        if isinstance(command, str) and command.strip():
+            pass  # explicit command below
+        elif req.get("engine") or req.get("model"):
+            try:
+                command = build_download_command(
+                    req.get("engine") or "", req.get("model") or "",
+                    host=req.get("host") or "127.0.0.1", port=req.get("port"))
+            except ValueError as e:
+                return JSONResponse({"error": str(e)}, status_code=400)
+        else:
+            return JSONResponse({"error": "command or engine+model required"},
                                 status_code=400)
+        v = validate_download_command(command)
+        if not v["ok"]:
+            return JSONResponse({"error": v["error"]}, status_code=409)
         try:
             rec = _downloads_mgr().start(command, name=req.get("name"))
         except ValueError as e:

@@ -32,7 +32,9 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -64,6 +66,144 @@ STOP_GRACE_SECONDS = 10.0
 
 # How often the socket poller looks for a listening TCP socket.
 SOCKET_POLL_SECONDS = 2.0
+
+# Supported download engines: canonical key -> launcher binary on PATH.
+# llama.cpp's binary is `llama` (subcommand `serve`); `llama-cli` is an
+# alias accepted for detection. `huggingface-cli` is the legacy `hf` alias.
+ENGINE_BINARIES = {"splash": "splash", "llama": "llama", "hf": "hf"}
+ENGINE_LABELS = {"splash": "splash", "llama": "llama.cpp", "hf": "hf"}
+_ENGINE_ALIASES = {
+    "splash": "splash",
+    "llama": "llama", "llama-cli": "llama",
+    "hf": "hf", "huggingface-cli": "hf",
+}
+
+_PORT_RE = re.compile(r"--port[= ]([0-9]+)")
+
+
+def detect_engine(command: str) -> str | None:
+    """Canonical engine key for a download command, or None if unsupported.
+
+    Detection is by argv[0] basename only; the subcommand / flags are the
+    caller's business. Returns e.g. ``"splash"``, ``"llama"`` or ``"hf"``.
+    """
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None
+    if not argv:
+        return None
+    return _ENGINE_ALIASES.get(os.path.basename(argv[0]))
+
+
+def engine_installed(engine: str) -> bool:
+    binary = ENGINE_BINARIES.get(engine)
+    return bool(binary) and shutil.which(binary) is not None
+
+
+def installed_engines() -> list[dict]:
+    """Supported engines with whether their binary is on PATH."""
+    return [
+        {"name": key, "label": ENGINE_LABELS[key], "binary": ENGINE_BINARIES[key],
+         "installed": engine_installed(key)}
+        for key in ENGINE_BINARIES
+    ]
+
+
+def parse_command_port(command: str) -> int | None:
+    """Explicit ``--port N`` / ``--port=N`` in a command, else None."""
+    m = _PORT_RE.search(command)
+    return int(m.group(1)) if m else None
+
+
+def port_in_use(port: int) -> bool:
+    """True if something already listens on `port` (bind probe on 0.0.0.0).
+
+    A bind attempt fails with EADDRINUSE when any process listens on the
+    port (loopback or wildcard); a successful bind proves it free and the
+    probe socket is closed immediately.
+    """
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        return True
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("0.0.0.0", port))
+        return False
+    except OSError:
+        return True
+
+
+def _require_port(port) -> int:
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise ValueError("a valid --port is required for this engine") from None
+    if not 1 <= port <= 65535:
+        raise ValueError(f"port {port} is out of range (1-65535)")
+    return port
+
+
+def build_download_command(engine: str, model: str, host: str = "127.0.0.1",
+                           port: int | None = None) -> str:
+    """Build the download command for a constructor selection.
+
+    splash / llama.cpp get explicit ``--host`` / ``--port`` (the download
+    is stopped before the server starts, but the values still matter for
+    the port check and for what the command would bind). hf has no server
+    step: ``hf download`` takes the repo (a ``:QUANT`` suffix selects a
+    file for the serve engines only, so it is dropped for hf).
+    """
+    if engine not in ENGINE_BINARIES:
+        supported = ", ".join(ENGINE_LABELS[e] for e in ENGINE_BINARIES)
+        raise ValueError(f"unsupported engine {engine!r} — supported engines: {supported}")
+    model = (model or "").strip()
+    if not model:
+        raise ValueError("model name is required")
+    host = (host or "127.0.0.1").strip() or "127.0.0.1"
+    if engine == "splash":
+        return (f"splash serve --model {shlex.quote(model)} "
+                f"--host {shlex.quote(host)} --port {_require_port(port)}")
+    if engine == "llama":
+        return (f"llama serve -hf {shlex.quote(model)} "
+                f"--host {shlex.quote(host)} --port {_require_port(port)}")
+    repo = model.removeprefix("hf://")
+    head, sep, _quant = repo.rpartition(":")
+    if sep and "/" not in _quant:  # `:QUANT` suffix, not a path segment
+        repo = head
+    return f"hf download {shlex.quote(repo)}"
+
+
+def validate_download_command(command: str) -> dict:
+    """Safety check for an explicit download command (API/CLI entry points).
+
+    Returns ``{"ok", "engine", "port", "error"}``. Refuses unsupported
+    engines, engines whose binary is not installed, and commands whose
+    explicit ``--port`` is already in use. `DownloadManager.start` itself
+    stays permissive (generic commands are legitimate there); this gate
+    is what the dashboard and CLI run before starting.
+    """
+    command = (command or "").strip()
+    if not command:
+        return {"ok": False, "engine": None, "port": None, "error": "empty command"}
+    engine = detect_engine(command)
+    if engine is None:
+        try:
+            argv = shlex.split(command)
+            got = os.path.basename(argv[0]) if argv else ""
+        except ValueError:
+            got = ""
+        supported = ", ".join(ENGINE_LABELS[e] for e in ENGINE_BINARIES)
+        return {"ok": False, "engine": None, "port": None,
+                "error": f"unsupported download engine {got!r} — supported engines: {supported}"}
+    if not engine_installed(engine):
+        return {"ok": False, "engine": engine, "port": parse_command_port(command),
+                "error": f"{ENGINE_LABELS[engine]} is not installed "
+                         f"(no {ENGINE_BINARIES[engine]!r} binary found on PATH)"}
+    port = parse_command_port(command)
+    if port is not None and port_in_use(port):
+        return {"ok": False, "engine": engine, "port": port,
+                "error": f"port {port} is already in use"}
+    return {"ok": True, "engine": engine, "port": port, "error": None}
 
 
 def derive_name(command: str) -> str:

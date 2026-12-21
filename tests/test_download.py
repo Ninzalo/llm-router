@@ -33,7 +33,13 @@ ROOT = os.path.dirname(os.path.abspath(__file__))          # tests/
 os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
 PY = sys.executable
 
-from llm_router.download import TERMINAL_STATES, DownloadManager, derive_name
+from unittest import mock
+
+from llm_router.download import (
+    TERMINAL_STATES, DownloadManager, build_download_command, detect_engine,
+    derive_name, installed_engines, parse_command_port, port_in_use,
+    validate_download_command,
+)
 
 failures = 0
 passes = 0
@@ -289,6 +295,63 @@ def main():
                 keeper.wait()
         finally:
             mgr.close()
+
+    # ---- engine detection / command construction / safety validation
+    from llm_router import download as DL
+    check(detect_engine("splash serve --model x") == "splash", "detect: splash")
+    check(detect_engine("/opt/homebrew/bin/llama serve -hf x") == "llama", "detect: llama by basename")
+    check(detect_engine("llama-cli serve") == "llama", "detect: llama-cli alias")
+    check(detect_engine("hf download hf://o/r") == "hf", "detect: hf")
+    check(detect_engine("huggingface-cli download x") == "hf", "detect: huggingface-cli alias")
+    check(detect_engine("curl http://x") is None, "detect: unsupported -> None")
+    check(detect_engine("") is None, "detect: empty -> None")
+    check(parse_command_port("x --port 1234") == 1234, "port parse: --port N")
+    check(parse_command_port("x --port=1235") == 1235, "port parse: --port=N")
+    check(parse_command_port("x") is None, "port parse: absent -> None")
+    bound = socket.socket(); bound.bind(("127.0.0.1", 0))
+    busy_port = bound.getsockname()[1]
+    try:
+        check(port_in_use(busy_port), "port_in_use: bound port is in use")
+    finally:
+        bound.close()
+    check(not port_in_use(free_port()), "port_in_use: free port is free")
+    check(build_download_command("splash", "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M", port=18080)
+          == "splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M --host 127.0.0.1 --port 18080",
+          "build: splash sets host+port explicitly")
+    check(build_download_command("llama", "Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0", host="0.0.0.0", port=18081)
+          == "llama serve -hf Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0 --host 0.0.0.0 --port 18081",
+          "build: llama sets host+port explicitly")
+    check(build_download_command("hf", "hf://unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/")
+          == "hf download unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/", "build: hf strips hf://")
+    check(build_download_command("hf", "org/repo:Q4_K_M") == "hf download org/repo",
+          "build: hf drops the :QUANT suffix (whole-repo download)")
+    try:
+        build_download_command("splash", "org/repo"); check(False, "build: splash without port raises")
+    except ValueError:
+        check(True, "build: splash without port raises")
+    try:
+        build_download_command("curl", "org/repo"); check(False, "build: unsupported engine raises")
+    except ValueError:
+        check(True, "build: unsupported engine raises")
+    with mock.patch.object(DL.shutil, "which", lambda b: "/usr/bin/" + b if b in ("splash", "hf") else None):
+        check([e["name"] for e in installed_engines()] == ["splash", "llama", "hf"],
+              "installed_engines: all three supported engines listed")
+        check({e["name"]: e["installed"] for e in installed_engines()}
+              == {"splash": True, "llama": False, "hf": True},
+              "installed_engines: reports per-engine install state")
+        check(validate_download_command("hf download org/repo")["ok"] is True,
+              "validate: installed engine, no port -> ok")
+        v = validate_download_command("llama serve -hf org/repo --port 18080")
+        check(v["ok"] is False and "not installed" in v["error"], "validate: missing binary refused", v["error"])
+        v = validate_download_command("curl http://x")
+        check(v["ok"] is False and "unsupported" in v["error"], "validate: unsupported engine refused", v["error"])
+        bound2 = socket.socket(); bound2.bind(("127.0.0.1", 0))
+        try:
+            v = validate_download_command(f"splash serve --model o/r --port {bound2.getsockname()[1]}")
+            check(v["ok"] is False and "already in use" in v["error"],
+                  "validate: explicit port in use refused", v["error"])
+        finally:
+            bound2.close()
 
     # ---- CLI surface
     p = subprocess.run([PY, "-m", "llm_router", "download", "--help"],
