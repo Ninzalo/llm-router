@@ -139,14 +139,18 @@ def main():
                 f.write(b"keep")
             os.symlink(outside, os.path.join(hub2, "models--org--one",
                                              "snapshots", "rev1", "ext.bin"))
+            os.makedirs(os.path.join(hub2, ".locks", "models--org--one"))
+            with open(os.path.join(hub2, ".locks", "models--org--one", "x.lock"), "wb") as f:
+                f.write(b"")
             res = D.delete_installed_model("org/one", cache2)
             check(res["ok"] is True and res["size_freed"] == 500,
                   "shared-blob delete frees only the exclusive blob", str(res))
             check(not os.path.exists(os.path.join(hub2, "models--org--one"))
                   and os.path.exists(only_one) is False
                   and os.path.exists(shared)
-                  and open(outside, "rb").read() == b"keep",
-                  "delete: repo + exclusive blob gone, shared blob + outside file kept")
+                  and open(outside, "rb").read() == b"keep"
+                  and not os.path.exists(os.path.join(hub2, ".locks", "models--org--one")),
+                  "delete: repo + exclusive blob + .locks gone, shared blob + outside file kept")
             res = D.delete_installed_model("org/two", cache2)
             check(res["ok"] is True and not os.path.exists(shared),
                   "delete: last referencer removes the shared blob", str(res))

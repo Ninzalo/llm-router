@@ -676,7 +676,12 @@ def delete_installed_model(repo_id: str, cache_dir: str | None = None) -> dict:
 
     shutil.rmtree(target)
 
-    # What still points at the orphaned targets?
+    # The hub keeps per-repo download locks in hub/.locks/<repo dir>; drop
+    # the deleted repo's lock dir too (lock files are inert once the repo
+    # is gone, but stale dirs pile up otherwise).
+    lock_dir = os.path.join(hub_real, ".locks", os.path.basename(target_real))
+    if os.path.isdir(lock_dir):
+        shutil.rmtree(lock_dir, ignore_errors=True)
     referenced: set[str] = set()
     try:
         siblings = os.listdir(hub_real)
