@@ -151,16 +151,19 @@ any time with `llm-router switch <name>` or from the dashboard.
 | | |
 |---|---|
 | **OpenAI-compatible proxy** | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/health` — stream and non-stream, pass-through of `temperature`, `top_p`, `max_tokens`, `stop`, tools, etc. |
-| **Memory-safe switching** | Exactly one large chat model in RAM; the previous one is stopped and *confirmed exited* before the next loads. Embedding servers coexist — kinds never stop each other. |
+| **Memory-safe switching** | Exactly one large chat model in RAM; the previous one is stopped and *confirmed exited* before the next loads. Embedding servers coexist — kinds never stop each other. Concurrent requests can't race a backend switch mid-forward (activation is serialized with the upstream send). |
 | **Owned or adopted backends** | Launch + supervise a model, or adopt a server running elsewhere; adopted models are never killed by the router. |
+| **Adapters** | Small translation servers the router runs alongside your models. The built-in `codex` adapter exposes the OpenAI `/v1` surface to the Codex desktop app (Responses API) — toggle it from the CLI or dashboard, with per-instance port derivation and model-name masking. |
 | **Live config reload** | Config edits (dashboard or hand-edited) apply within seconds — add/remove/edit models with no router restart. Invalid edits are rejected, never crash the router. |
 | **Safe restart on command change** | Edit a running model's startup `command`/`env` and the router restarts it in place — in-flight requests drain first, the old process is confirmed exited before the new one loads, adopted/external models are never touched. |
 | **Model picker semantics** | Advertises `context_length` (clients require ≥ 64000 to accept a chat model) and injects a sensible `reasoning_effort` when the client omits it. |
 | **Chat & embedding kinds** | Embedding models are hidden from the picker but routable by name, **autostarted on boot** (clients often talk straight to their port), and never stopped by chat switching. |
 | **Idle auto-stop** | Optionally stop a model after N seconds of log silence; the router restarts it on the next request. |
-| **Web dashboard** | Browser UI for instances, models, pp/tg rates, a validated config editor, and live logs — run/stop and switch without a terminal; status tags include transitional starting/stopping states. |
+| **Web dashboard** | Browser UI: Overview (instances, models, pp/tg rates, active adapters), Run-instance form, drag-and-drop config editor, an installed-models page, a download manager, adapter toggles, and live logs — run/stop and switch without a terminal; status tags include transitional starting/stopping states. |
 | **Robust shutdown** | Owned backends torn down on `SIGINT`/`SIGTERM`/`SIGKILL`; orphaned process groups reaped. |
 | **HF-style naming** | Models are referenced by `repo:tag` (e.g. `unsloth/Qwen3-8B-GGUF:Q4_K_M`); the router maps names to upstream ids. |
+| **Installed-model management** | The dashboard's Models page lists every model in the local Hugging Face cache with size and files, and uninstalls one (confirmation-gated, irreversible) — deleting the repo *and* its orphaned shared-blob files, so disk space is really reclaimed. |
+| **Model downloads** | `llm-router download` and the dashboard's Download tab fetch a model and stop at the server step (no server left running). A constructor builds the command from an engine (`splash`, `llama.cpp`, `hf` — detected from what's installed) and a model name; host and port are chosen by the backend, and explicit ports are refused if already in use. History is kept and can be cleared. |
 | **Quiet by default** | Per-instance and per-model logs go to files; the console stays clean. `llm-router watch` follows them. |
 | **Zero-config discovery** | `config.yaml` is auto-resolved (`--config` → `$LLM_ROUTER_CONFIG` → `~/.config/llm-router/` → repo), so the CLI works from any directory. |
 
@@ -181,6 +184,8 @@ any time with `llm-router switch <name>` or from the dashboard.
 | `llm-router dashboard` | Web dashboard: instances, models, pp/tg rates, config editor, live logs. |
 | `llm-router dashboard restart` | Stop the running dashboard and start it again in the background (starts one if none is running). |
 | `llm-router update` | Update this checkout to the latest GitHub release (fast-forward; re-installs only if dependencies changed), then restart processes to run the new code. |
+| `llm-router adapter list\|run <name>\|stop <name>\|status` | List adapters and their state; start/stop one now (and set its autostart), or show state. The built-in `codex` adapter needs no config. |
+| `llm-router download "<command>"` | Download a model: run a download command (e.g. `splash serve --model org/repo:QUANT`) and stop it as soon as its server step begins, so only the download happens. Refuses unsupported engines and explicit ports already in use. |
 
 Global flags: `--config P` / `--path P` (config path), `--host H` / `--port N`
 (override the bind), `--preload` / `--no-preload` (force the default model on/off
@@ -236,6 +241,29 @@ unless you set them explicitly.
 | `port` | `8799` | Dashboard port. |
 | `browser` | `true` | Auto-open the browser on start. |
 
+### `adapters:` — managed translation servers (optional)
+
+Adapters are small servers the router runs alongside your models as managed
+subprocesses. The built-in `codex` adapter exposes the router's OpenAI `/v1`
+to the Codex desktop app (which speaks the Responses API) and is always
+available with **no config needed** — this section only overrides its settings
+and autostart:
+
+```yaml
+adapters:
+  codex:
+    enabled: false          # autostart when the router boots
+    port: 8790              # omit to derive per instance: router.port + 3
+    listen: 0.0.0.0         # bind address
+    default_model: gpt-6.3-astra   # served for unknown client model names
+    models:                 # client-facing aliases → real upstream models
+      gpt-6.3-astra: Qwen4-35B-A3B:Q4_XL
+```
+
+An adapter already running under another supervisor is adopted as external:
+reported, but never stopped by the router. Toggle from the CLI
+(`llm-router adapter run|stop codex`) or the dashboard's Adapters tab.
+
 A complete annotated template lives in [`config.example.yaml`](config.example.yaml).
 
 ## Connecting clients
@@ -270,25 +298,43 @@ llm-router dashboard restart   # stop the running one, start it again in the bac
 A single-page UI for running and managing the router from the browser:
 
 - **Overview** — every running instance and its configured models (the active
-  one labelled), each with its configured context length (shortened, e.g.
-  `256K`), current **and** average prompt/generation (pp/tg) rates
-  per instance and per model. Model status tags show `active` / `running` /
-  `stopped`, plus yellow **starting** / **stopping** tags while a model is
-  spawning or being torn down.
-- **Run / stop instances** — a **Run default instance** button starts the router
-  if it isn't up, and each instance card has **Restart** and **Stop** buttons —
-  Restart stops the instance and starts it again from its own config (on a
-  stopped instance it simply starts it). Every running,
-  router-owned model's row carries its own **Stop** button — active or not,
-  chat or embedding — that force-stops just that model (in-flight requests are
-  cut off; models the router didn't start are never killed). The dashboard is
-  its own process and never auto-starts a router.
+  one labelled), sorted chat-first then by context length, each with its
+  configured context length (shortened, e.g. `256K`), current **and** average
+  prompt/generation (pp/tg) rates per instance and per model — averages are
+  computed over the last **50** samples. Model status tags show `active` /
+  `running` / `stopped`, plus yellow **starting** / **stopping** tags while a
+  model is spawning or being torn down. When an adapter is running, an
+  **Adapters** table appears under the instance with its base URL. Base URLs
+  (router and adapter) are clickable — click to copy, with a confirmation toast.
+- **Run instance** — start a new router instance from a form: port, default /
+  active model, preload toggle, the LLMs to include (chat first, embeddings
+  last), and adapter toggles at the end. Changed adapter toggles are applied to
+  the new instance immediately. Every instance card also has **Restart** and
+  **Stop** buttons, and each running, router-owned model's row has its own
+  **Stop** button (in-flight requests are cut off; models the router didn't
+  start are never killed). The dashboard is its own process and never
+  auto-starts a router.
 - **Config editor** — edit `config.yaml` in the browser with validation; a save
   takes effect immediately — the dashboard pings every running router to
   live-reload on save (the 30 s config watcher remains as a backstop), so no
   router restart is needed and clients like `/model --refresh` see the new
   values on their next request. Editing a running model's `command`/`env`
-  safely restarts that model.
+  safely restarts that model. Model cards can be reordered by drag-and-drop or
+  with the ▲/▼ arrows (the end cards' outward arrows are disabled).
+- **Models** — every model downloaded into the local Hugging Face cache, with
+  size and file count, auto-refreshing every 5 seconds while the tab is open
+  (plus a manual Refresh). The trash icon uninstalls a model — after a
+  confirmation warning that deletion is irreversible — removing its repo
+  directory **and** the shared-blob files only it referenced, so the disk space
+  is actually freed.
+- **Download** — fetch models without leaving the browser. A constructor picks
+  an installed engine (`splash`, `llama.cpp`, `hf`), a model name, and builds
+  the command (preview shown live); host and port are chosen by the backend, and
+  an explicit command is refused if its engine is unsupported or its `--port` is
+  already in use. Downloads stop at the server step, so no server is left
+  running; history is listed and can be cleared.
+- **Adapters** — per-adapter toggles for the built-in `codex` adapter (start /
+  stop now and set autostart), its port, and its model-name masking.
 - **Live logs** — watch router and model logs in place.
 - **Header** — **Check for updates** asks GitHub whether a newer release
   exists (read-only — `llm-router update` applies it), and **Restart
@@ -381,7 +427,10 @@ python tests/test_idle_stop.py
 python tests/test_external_detect.py
 python tests/test_live_reload.py
 python tests/test_restart_on_command_change.py
-bash tests/run_test.sh        # core suite
+python tests/test_forward_gate.py        # concurrent switches on a shared port
+python tests/test_installed_models.py    # Models page scan + blob-aware delete
+python tests/test_download.py            # download constructor + safety checks
+bash tests/run_test.sh                    # core suite
 ```
 
 The test suites are hermetic by design: they spin up the router on isolated
