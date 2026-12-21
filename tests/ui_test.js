@@ -283,6 +283,32 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     adSec ? adSec.textContent : "(no section)");
   check("overview: adapters section is inside the instance card, below the models table",
     !!adSec && !!card.querySelector('table') && (card.querySelector('table').compareDocumentPosition(adSec) & 4) !== 0);
+  // Click-to-copy base URLs: router + adapter URLs copy and show a 3s toast.
+  const copiedUrls = [];
+  Object.defineProperty(w.navigator, 'clipboard', {
+    value: { writeText: async (t) => { copiedUrls.push(t); } }, configurable: true });
+  const routerUrlEl = card.querySelector('[data-copy="http://127.0.0.1:18590"]');
+  check("overview: router base_url is click-to-copy", !!routerUrlEl && routerUrlEl.classList.contains('copyable'));
+  const adapterUrlEl = adSec && adSec.querySelector('[data-copy="http://127.0.0.1:9100"]');
+  check("overview: adapter base_url is click-to-copy", !!adapterUrlEl && adapterUrlEl.classList.contains('copyable'));
+  const toast = d.querySelector('#copyToast');
+  check("copy: toast hidden initially", !!toast && !toast.classList.contains('show'));
+  if (routerUrlEl) routerUrlEl.click();
+  await sleep(50);
+  check("copy: clicking router base_url writes it to the clipboard",
+    JSON.stringify(copiedUrls) === JSON.stringify(["http://127.0.0.1:18590"]), JSON.stringify(copiedUrls));
+  check("copy: toast confirms the copied router base_url",
+    !!toast && toast.classList.contains('show') && /Base URL copied: http:\/\/127\.0\.0\.1:18590/.test(toast.textContent),
+    toast ? toast.textContent : "(no toast)");
+  if (adapterUrlEl) adapterUrlEl.click();
+  await sleep(50);
+  check("copy: clicking adapter base_url writes it to the clipboard",
+    copiedUrls[copiedUrls.length - 1] === "http://127.0.0.1:9100", JSON.stringify(copiedUrls));
+  check("copy: toast confirms the copied adapter base_url",
+    !!toast && /Base URL copied: http:\/\/127\.0\.0\.1:9100/.test(toast.textContent),
+    toast ? toast.textContent : "(no toast)");
+  await sleep(3100);
+  check("copy: toast hides after 3s", !!toast && !toast.classList.contains('show'));
   const activeBadge = d.querySelector('#instances .badge.active');
   check("task1: active badge itself carries no ? tooltip", !!activeBadge && activeBadge.querySelectorAll('.tip').length === 0);
   // Stop-instance button (new feature)

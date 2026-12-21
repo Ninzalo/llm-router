@@ -46,6 +46,15 @@
   td.st{white-space:nowrap}
   .mname{display:inline-block;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
   .dim{color:var(--muted)}
+  /* click-to-copy base URLs: pointer + dotted underline on hover */
+  .copyable{cursor:pointer}
+  .copyable:hover{text-decoration:underline dotted;text-decoration-color:var(--muted)}
+  /* transient "base URL copied" notification, bottom-center, 3s */
+  .copy-toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:200;
+    background:var(--tipbg);color:var(--tipfg);padding:10px 16px;border-radius:8px;
+    font-size:13px;box-shadow:0 6px 22px rgba(0,0,0,.4);opacity:0;pointer-events:none;
+    transition:opacity .2s ease;max-width:80vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .copy-toast.show{opacity:1}
   .badge{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;padding:2px 8px;border-radius:20px}
   .badge .dot{width:7px;height:7px;border-radius:50%}
   .badge.active{background:rgba(22,163,74,.15);color:var(--good)} .badge.active .dot{background:var(--good)}
@@ -435,6 +444,31 @@ function parseCtx(s){
 // HTML-escape a value for text content or a quoted attribute (model names
 // are user-controlled config strings).
 function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+// Click-to-copy base URLs: show a bottom-center notification for 3s once
+// the URL is on the clipboard (clipboard API, textarea fallback for
+// non-secure contexts).
+let copyToastTimer=null;
+function showCopyToast(msg){
+  const t=document.getElementById('copyToast'); if(!t) return;
+  t.textContent=msg; t.classList.add('show');
+  if(copyToastTimer) clearTimeout(copyToastTimer);
+  copyToastTimer=setTimeout(()=>t.classList.remove('show'),3000);
+}
+async function copyBaseUrl(url){
+  let ok=false;
+  try{
+    if(navigator.clipboard && navigator.clipboard.writeText){ await navigator.clipboard.writeText(url); ok=true; }
+  }catch(e){}
+  if(!ok){
+    try{
+      const ta=document.createElement('textarea'); ta.value=url;
+      ta.style.position='fixed'; ta.style.opacity='0';
+      document.body.appendChild(ta); ta.select();
+      ok=document.execCommand('copy'); ta.remove();
+    }catch(e){}
+  }
+  if(ok) showCopyToast('Base URL copied: '+url);
+}
 async function jget(u){ const r=await fetch(u); if(!r.ok) throw new Error(u+' -> '+r.status); return r.json(); }
 async function jsend(u, body, method){ const r=await fetch(u,{method:method||'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); return r.json(); }
 // Status messages are transient feedback: a green (ok) line lingers for
@@ -492,7 +526,7 @@ function renderInstance(inst){
   const src = (inst.sources||[]).join(', ');
   let html = `<div class="row" style="margin-bottom:10px">
     <strong>:${inst.port}</strong>
-    <span class="dim">${inst.base_url}</span>
+    <span class="dim copyable" data-copy="${esc(inst.base_url)}" title="Click to copy base URL">${esc(inst.base_url)}</span>
     <span class="badge ${inst.reached?'running':'stopped'}"><span class="dot"></span>${inst.reached?'reached':'unreachable'}</span>
     <span class="hint">pid ${inst.pid} · ${src}</span>
     <span class="spacer"></span>
@@ -544,13 +578,16 @@ function renderInstance(inst){
     adapters.forEach(a=>{
       html += `<tr>
         <td><span class="mname">${esc(a.name)}</span></td>
-        <td class="dim">${esc(a.base_url||'')}</td>
+        <td class="dim"><span class="copyable" data-copy="${esc(a.base_url||'')}" title="Click to copy base URL">${esc(a.base_url||'')}</span></td>
         <td><span class="badge running"><span class="dot"></span>running</span>${a.external?' <span class="hint">external</span>':''}${a.state?' <span class="hint">'+esc(a.state)+'</span>':''}${a.pid?' <span class="hint">pid '+a.pid+'</span>':''}</td>
       </tr>`;
     });
     html += `</tbody></table></div>`;
   }
   div.innerHTML = html;
+  div.querySelectorAll('[data-copy]').forEach(el=>{
+    el.addEventListener('click',()=>copyBaseUrl(el.dataset.copy));
+  });
   const stopBtn=div.querySelector('[data-stop]');
   if(stopBtn) stopBtn.addEventListener('click',()=>stopInstance(inst.port));
   const restartBtn=div.querySelector('[data-restart]');
@@ -1405,5 +1442,6 @@ initTheme();
   startPolling();
 })();
 </script>
+<div id="copyToast" class="copy-toast" role="status" aria-live="polite"></div>
 </body>
 </html>
