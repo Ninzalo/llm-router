@@ -86,6 +86,18 @@ function makeData(running) {
           state: "running", exit_code: null, pid: 4321, log_path: "/tmp/logs/download-dl-1.log" }
       ]
     },
+    models: {
+      ok: true,
+      cache_dir: "/Users/test/.cache/huggingface/hub",
+      models: [
+        { repo_id: "unsloth/Qwen3.8-27B-GGUF",
+          path: "/Users/test/.cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF",
+          size_bytes: 16384000, files: 3 },
+        { repo_id: "Qwen/Qwen3-Embedding-0.6B-GGUF",
+          path: "/Users/test/.cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B-GGUF",
+          size_bytes: 536870912, files: 2 }
+      ]
+    },
     calls: []   // records (url, method, body) for action assertions
   };
 }
@@ -148,6 +160,13 @@ function buildDom(data) {
         else if (String(url).startsWith("/api/adapters/mapping?")) out = data.mapping;
         else if (method === "POST" && url === "/api/adapters/toggle") { out = { ok: true, name: (body || {}).name, enabled: (body || {}).enabled }; adapterDir = (body || {}).enabled !== false; adapterPhase = 0; }
         else if (method === "POST" && url === "/api/adapters/mapping") out = { ok: true, name: (body || {}).name, adapters: [] };
+        else if (url === "/api/models" && method === "GET") out = data.models;
+        else if (url === "/api/models/delete" && method === "POST") {
+          const i = data.models.models.findIndex(m => m.repo_id === (body || {}).repo_id);
+          const removed = i >= 0 ? data.models.models.splice(i, 1)[0] : null;
+          out = removed ? { ok: true, repo_id: removed.repo_id, size_freed: removed.size_bytes }
+                        : { ok: false, error: "model not installed" };
+        }
         else if (String(url).startsWith("/api/downloads/") && String(url).includes("/log")) out = { ok: true, id: "dl-1", text: "fetching 45% …", size: 17 };
         else if (url === "/api/downloads" && method === "GET") out = data.downloads;
         else if (url === "/api/downloads" && method === "POST") {
@@ -204,9 +223,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("removed: 'Current prompt' metric tooltip gone", !tipSet.has("Most recent prompt-processing speed (tokens/sec) — how fast this instance is chewing through the prompt."));
   // Task 1: Overview -> Running Instances -> active model badge tooltip removed
   check("task1: active-model tooltip removed from tip set", !tipSet.has("This model is the instance's active model — /v1 requests are routed to it right now."));
-  check("6 tabs present, Download between Config and Adapters",
+  check("7 tabs present, Models between Config and Download",
         [...d.querySelectorAll(".tabs button")].map(b => b.dataset.tab).join(",")
-        === "overview,run,config,download,adapters,logs");
+        === "overview,run,config,models,download,adapters,logs");
   check("adapters tab present", !!d.querySelector('.tabs button[data-tab="adapters"]'));
 
   // overview rendering
@@ -620,6 +639,65 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("dismiss: running banner shown after instance start", (dD.querySelector("#banner").className || "").includes("run"));
   check("dismiss: no adapters section when instance reports no adapters", !dD.querySelector('#instances .inst-adapters'));
   domD.window.close();
+
+  /* ---------- Scenario M: Models page — list, manual refresh, uninstall ---------- */
+  console.log("\nScenario M: Models page (installed models + uninstall)");
+  const M = makeData(true);
+  const domM = buildDom(M);
+  const dM = domM.window.document;
+  await sleep(400);
+  check("models: tab present between config and download",
+    [...dM.querySelectorAll(".tabs button")].map(b => b.dataset.tab).join(",")
+    === "overview,run,config,models,download,adapters,logs");
+  check("models: section present and hidden until selected", !!dM.querySelector("#tab-models")
+    && !dM.querySelector("#tab-models").classList.contains("active"));
+  // Switch to the Models tab: refreshModels() fires and renders the fixture.
+  dM.querySelector('.tabs button[data-tab="models"]').click();
+  await sleep(300);
+  check("models: section becomes active on tab click", dM.querySelector("#tab-models").classList.contains("active"));
+  check("models: rows rendered from /api/models",
+    /unsloth\/Qwen3\.8-27B-GGUF/.test(dM.querySelector("#modelsList").textContent)
+    && /Qwen\/Qwen3-Embedding-0\.6B-GGUF/.test(dM.querySelector("#modelsList").textContent));
+  check("models: sizes formatted (16 MB, 512 MB)",
+    /16 MB/.test(dM.querySelector("#modelsList").textContent)
+    && /512 MB/.test(dM.querySelector("#modelsList").textContent));
+  check("models: meta reports count + cache dir",
+    /2 models in \/Users\/test\/\.cache\/huggingface\/hub/.test(dM.querySelector("#modelsMeta").textContent));
+  const trashBtns = Array.from(dM.querySelectorAll("#modelsList [data-del-model]"));
+  check("models: every row has a trash icon on the right",
+    trashBtns.length === 2 && trashBtns.every(b => b.closest("tr").lastElementChild === b.closest("td")));
+  check("models: trash buttons carry the repo_id",
+    trashBtns.map(b => b.dataset.delModel).join(",")
+    === "unsloth/Qwen3.8-27B-GGUF,Qwen/Qwen3-Embedding-0.6B-GGUF");
+  // Cancelled confirm: no delete POST, row stays.
+  let confirmMsg = "";
+  domM.window.confirm = (msg) => { confirmMsg = msg; return false; };
+  trashBtns[0].click();
+  await sleep(100);
+  check("models: confirm dialog names the model and warns IRREVERSIBLE",
+    /unsloth\/Qwen3\.8-27B-GGUF/.test(confirmMsg) && /IRREVERSIBLE/.test(confirmMsg)
+    && /permanently deletes/.test(confirmMsg), confirmMsg.slice(0, 120));
+  check("models: cancelling the confirm sends no delete POST",
+    !M.calls.some(c => c.url === "/api/models/delete"));
+  check("models: cancelled row stays in the list", /unsloth\/Qwen3\.8-27B-GGUF/.test(dM.querySelector("#modelsList").textContent));
+  // Confirmed: delete POST with the repo_id, row removed after refresh.
+  domM.window.confirm = () => true;
+  trashBtns[0].click();
+  await sleep(300);
+  check("models: confirmed trash POSTs /api/models/delete with repo_id",
+    M.calls.some(c => c.url === "/api/models/delete" && c.method === "POST" && c.body && c.body.repo_id === "unsloth/Qwen3.8-27B-GGUF"));
+  check("models: deleted row disappears after refresh",
+    !/unsloth\/Qwen3\.8-27B-GGUF/.test(dM.querySelector("#modelsList").textContent)
+    && /Qwen\/Qwen3-Embedding-0\.6B-GGUF/.test(dM.querySelector("#modelsList").textContent));
+  check("models: status confirms the uninstall",
+    /Uninstalled unsloth\/Qwen3\.8-27B-GGUF/.test(dM.querySelector("#modelsStatus").textContent));
+  // Manual refresh button re-fetches the list.
+  const beforeRefresh = M.calls.filter(c => c.url === "/api/models").length;
+  dM.querySelector("#refreshModelsBtn").click();
+  await sleep(200);
+  check("models: manual Refresh re-fetches /api/models",
+    M.calls.filter(c => c.url === "/api/models").length > beforeRefresh);
+  domM.window.close();
 
   /* ---------- Scenario E: transient starting/stopping tags ---------- */
   console.log("\nScenario E: yellow starting/stopping tags on the overview");

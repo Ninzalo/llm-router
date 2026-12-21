@@ -548,6 +548,78 @@ def _dash_bind():
     return host or "127.0.0.1", port or DEFAULT_DASH_PORT
 
 
+# ------------------------------------------------------------------- HF cache
+def _hf_cache_dir() -> str:
+    """Root of the local Hugging Face cache (HF_HOME, else ~/.cache/huggingface)."""
+    return os.environ.get("HF_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache", "huggingface")
+
+
+def _hub_dir(cache_dir: str | None = None) -> str:
+    return os.path.join(cache_dir or _hf_cache_dir(), "hub")
+
+
+def _repo_id_from_cache_name(name: str) -> str | None:
+    """``models--unsloth--Qwen3.8-27B-GGUF`` -> ``unsloth/Qwen3.8-27B-GGUF``.
+
+    HF encodes the ``/`` in a repo id as ``--``; each of org/repo may itself
+    contain single dashes, so the split must be on the double-dash only.
+    """
+    if not name.startswith("models--"):
+        return None
+    parts = name[len("models--"):].split("--")
+    if len(parts) != 2 or not all(parts):
+        return None
+    return parts[0] + "/" + parts[1]
+
+
+_REPO_PART_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
+
+
+def _model_cache_path(repo_id: str, cache_dir: str | None = None) -> str | None:
+    """Absolute hub path for ``org/repo``, or None for a malformed/unsafe id.
+
+    The returned path is built purely from the validated parts, so a
+    ``../``-style id can never escape the hub.
+    """
+    parts = repo_id.split("/")
+    if len(parts) != 2 or any(not _REPO_PART_RE.match(p) for p in parts):
+        return None
+    return os.path.join(_hub_dir(cache_dir), "models--" + "--".join(parts))
+
+
+def _dir_size(path: str) -> tuple[int, int]:
+    """(total bytes, regular-file count) under path, not following symlinks."""
+    total, files = 0, 0
+    for root, _dirs, names in os.walk(path, followlinks=False):
+        for n in names:
+            try:
+                total += os.path.getsize(os.path.join(root, n))
+                files += 1
+            except OSError:
+                pass
+    return total, files
+
+
+def list_installed_models(cache_dir: str | None = None) -> list[dict]:
+    """All model repos present in the HF cache hub, sorted by repo id."""
+    hub = _hub_dir(cache_dir)
+    if not os.path.isdir(hub):
+        return []
+    out = []
+    for name in sorted(os.listdir(hub)):
+        repo_id = _repo_id_from_cache_name(name)
+        if repo_id is None:
+            continue
+        path = os.path.join(hub, name)
+        if not os.path.isdir(path):
+            continue
+        size, files = _dir_size(path)
+        out.append({"repo_id": repo_id, "path": path,
+                    "size_bytes": size, "files": files})
+    return out
+
+
 # -------------------------------------------------------------------- the app
 def build_dashboard_app() -> FastAPI:
     app = FastAPI(title="llm-router dashboard", docs_url=None, openapi_url=None, redoc_url=None)
@@ -1365,6 +1437,42 @@ def build_dashboard_app() -> FastAPI:
         if not _downloads_mgr().remove(dl_id):
             return JSONResponse({"error": f"unknown download {dl_id}"}, status_code=404)
         return JSONResponse({"ok": True, "id": dl_id})
+
+    # ---------------- installed models (HF cache) ----------------
+    @app.get("/api/models")
+    def api_models():
+        """Every model downloaded into the local Hugging Face cache hub.
+
+        The dashboard's Models page lists these (``models--<org>--<repo>``
+        directories under ``$HF_HOME/hub`` or ``~/.cache/huggingface/hub``)
+        so a model can be fully uninstalled from the device.
+        """
+        return JSONResponse({"ok": True, "cache_dir": _hub_dir(),
+                             "models": list_installed_models()})
+
+    @app.post("/api/models/delete")
+    def api_models_delete(req: dict):
+        """Delete one installed model's cache directory (IRREVERSIBLE).
+
+        ``{"repo_id": "org/repo"}``. Only a ``models--<org>--<repo>`` child
+        of the hub is ever removed; anything else is rejected, and a
+        missing model is a 404. The config entry (if any) is left alone —
+        starting a model whose files were deleted re-downloads it.
+        """
+        if not isinstance(req, dict) or not isinstance(req.get("repo_id"), str):
+            return JSONResponse({"error": "json body with repo_id required"},
+                                status_code=400)
+        target = _model_cache_path(req["repo_id"])
+        if target is None:
+            return JSONResponse({"error": f"invalid repo_id {req['repo_id']!r}"},
+                                status_code=400)
+        if not os.path.isdir(target):
+            return JSONResponse({"error": f"model {req['repo_id']} not installed"},
+                                status_code=404)
+        size, _files = _dir_size(target)
+        shutil.rmtree(target)
+        return JSONResponse({"ok": True, "repo_id": req["repo_id"],
+                             "size_freed": size})
 
     @app.get("/api/downloads/{dl_id}/log")
     def api_downloads_log(dl_id: str, nbytes: int = 16384):

@@ -148,6 +148,7 @@
     <button class="active" data-tab="overview">Overview</button>
     <button data-tab="run">Run Instance</button>
     <button data-tab="config">Config</button>
+    <button data-tab="models">Models</button>
     <button data-tab="download">Download</button>
     <button data-tab="adapters">Adapters</button>
     <button data-tab="logs">Logs</button>
@@ -235,6 +236,19 @@
         <span class="hint">Validating before every save — an invalid config is never written.</span>
       </div>
       <div class="status" id="cfgStatus"></div>
+    </div>
+  </section>
+
+  <!-- ============================== MODELS ============================== -->
+  <section class="tab" id="tab-models">
+    <div class="card">
+      <h2>Models on this device <span class="tip" data-tip="Every model downloaded into the local Hugging Face cache. The trash icon on a row uninstalls the model: its files are permanently deleted from disk. Auto-refreshes every 5 seconds while this tab is open.">?</span></h2>
+      <div class="meta" id="modelsMeta">Scanning the Hugging Face cache…</div>
+      <div class="row" style="margin-bottom:12px">
+        <button class="btn ghost sm" id="refreshModelsBtn" title="Reload the installed-model list">↻ Refresh</button>
+      </div>
+      <div id="modelsList"></div>
+      <div class="status" id="modelsStatus"></div>
     </div>
   </section>
 
@@ -402,6 +416,7 @@ $$('.tabs button').forEach(b=>b.addEventListener('click',()=>{
   if(b.dataset.tab==='logs') refreshLogs();
   if(b.dataset.tab==='overview') refreshOverview();
   if(b.dataset.tab==='adapters') refreshAdapters();
+  if(b.dataset.tab==='models') refreshModels();
   if(b.dataset.tab==='download') refreshDownloads();
 }));
 
@@ -737,8 +752,57 @@ function startPolling(){
     }
     if($('#tab-overview').classList.contains('active')) applyOverview(d);
     else updateNoInstPop(d.instances, d.default);   // keep the pop-up current even when the Overview tab is not active
+    if($('#tab-models').classList.contains('active')) refreshModels();
   }, 5000);
 }
+
+/* ------------------------------ models ------------------------------ */
+// Installed models (Models tab): every model in the local Hugging Face
+// cache. The list auto-refreshes on the shared 5s poll while the tab is
+// open and on manual Refresh. The trash icon uninstalls a model — its
+// files are permanently deleted, so deletion is gated on a confirm that
+// says so explicitly.
+function fmtBytes(n){
+  const u=['B','KB','MB','GB','TB'];
+  let v=Number(n)||0, i=0;
+  while(v>=1024 && i<u.length-1){ v/=1024; i++; }
+  return (i>0 && v<10 ? v.toFixed(1) : String(Math.round(v))) + ' ' + u[i];
+}
+async function refreshModels(){
+  let d; try{ d=await jget('/api/models'); }catch(e){ return; }
+  const wrap=$('#modelsList'); if(!wrap) return;
+  const meta=$('#modelsMeta');
+  if(meta) meta.textContent = (d.models||[]).length
+    ? `${d.models.length} model${d.models.length===1?'':'s'} in ${d.cache_dir}`
+    : `No models in ${d.cache_dir}`;
+  if(!d.models || !d.models.length){
+    wrap.innerHTML='<div class="empty">No models installed yet. Download one from the Download tab.</div>';
+    return;
+  }
+  wrap.innerHTML='<table><thead><tr><th>Model</th><th>Size</th><th>Files</th><th style="text-align:right">Action</th></tr></thead><tbody>'
+    + d.models.map(m=>`<tr>
+        <td><span class="mname" title="${esc(m.path)}">${esc(m.repo_id)}</span><br><span class="dim" style="font-size:11px">${esc(m.path)}</span></td>
+        <td>${fmtBytes(m.size_bytes)}</td>
+        <td>${m.files}</td>
+        <td style="text-align:right;white-space:nowrap">
+          <button class="btn icon danger" data-del-model="${esc(m.repo_id)}" data-size="${fmtBytes(m.size_bytes)}" data-path="${esc(m.path)}" title="Uninstall this model — permanently delete its files from disk">${DL_TRASH_SVG}</button>
+        </td></tr>`).join('') + '</tbody></table>';
+  wrap.querySelectorAll('[data-del-model]').forEach(btn=>{
+    btn.addEventListener('click',()=>deleteInstalledModel(btn.dataset.delModel, btn.dataset.size, btn.dataset.path));
+  });
+}
+async function deleteInstalledModel(repoId, sizeText, path){
+  if(!window.confirm(`Uninstall "${repoId}"?\n\nThis permanently deletes ${sizeText} of model files from:\n${path}\n\nThis action is IRREVERSIBLE — the files cannot be recovered. A configured model using it would have to be re-downloaded next time it is started.\n\nContinue?`)) return;
+  let d; try{ d=await jsend('/api/models/delete',{repo_id:repoId}); }catch(e){ d=null; }
+  const s=$('#modelsStatus');
+  if(d && d.ok){
+    if(s) showStatus(s,true,`Uninstalled ${repoId} (freed ${fmtBytes(d.size_freed)})`);
+    refreshModels();
+  } else if(s){
+    showStatus(s,false,`Uninstall failed for ${repoId}: ${(d&&d.error)||'request error'}`);
+  }
+}
+$('#refreshModelsBtn').addEventListener('click',refreshModels);
 
 /* ------------------------------ downloads ------------------------------ */
 // Model downloads (Download tab): the dashboard process runs the download

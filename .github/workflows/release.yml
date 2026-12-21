@@ -90,6 +90,9 @@ jobs:
       - name: Config nulls + Codex adapter units
         run: python tests/test_config_codex_units.py
 
+      - name: Installed models (HF-cache scan + guarded uninstall)
+        run: python tests/test_installed_models.py
+
       - name: Stop pidfile scoping (scoped stop keeps other pidfiles)
         run: python tests/test_stop_pidfiles.py
 
