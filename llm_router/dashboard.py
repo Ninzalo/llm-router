@@ -602,7 +602,12 @@ def _dir_size(path: str) -> tuple[int, int]:
 
 
 def list_installed_models(cache_dir: str | None = None) -> list[dict]:
-    """All model repos present in the HF cache hub, sorted by repo id."""
+    """All model repos present in the HF cache hub.
+
+    Sorted by the model's own name (the part after ``org/``), not by the
+    author — so ``Qwen3-Embedding`` sorts before ``Qwen3.8-27B`` even
+    when the orgs differ. Case-insensitive, repo id as tie-break.
+    """
     hub = _hub_dir(cache_dir)
     if not os.path.isdir(hub):
         return []
@@ -617,10 +622,35 @@ def list_installed_models(cache_dir: str | None = None) -> list[dict]:
         size, files = _dir_size(path)
         out.append({"repo_id": repo_id, "path": path,
                     "size_bytes": size, "files": files})
+    out.sort(key=lambda m: (m["repo_id"].split("/", 1)[-1].lower(), m["repo_id"]))
     return out
 
 
 # -------------------------------------------------------------------- the app
+def _adapter_list_for_config(structured: dict, path: str) -> list[dict]:
+    """Adapters available to a new instance: ``[{name, enabled, builtin}]``.
+
+    Built-ins (e.g. codex) always appear — the router ships them even when
+    the config has no ``adapters:`` section — plus any non-builtin names
+    from the config. ``enabled`` comes from the loaded config when it
+    parses, else from the raw ``adapters:`` mapping. Sorted by name.
+    """
+    from .adapter_manager import BUILTIN_ADAPTERS
+    raw = (structured or {}).get("adapters") if isinstance(structured, dict) else None
+    enabled: dict[str, bool] = {}
+    if isinstance(raw, dict):
+        for name, spec in raw.items():
+            enabled[name] = bool(isinstance(spec, dict) and spec.get("enabled"))
+    try:
+        cfg = load_config(path)
+        enabled = {name: bool(spec.enabled) for name, spec in cfg.adapters.items()}
+    except Exception:
+        pass
+    names = set(BUILTIN_ADAPTERS) | set(enabled)
+    return [{"name": n, "enabled": bool(enabled.get(n)), "builtin": n in BUILTIN_ADAPTERS}
+            for n in sorted(names)]
+
+
 def build_dashboard_app() -> FastAPI:
     app = FastAPI(title="llm-router dashboard", docs_url=None, openapi_url=None, redoc_url=None)
     tracker = RateTracker(state_dir=str(_state_dir()))
@@ -971,6 +1001,7 @@ def build_dashboard_app() -> FastAPI:
                 "router": (structured or {}).get("router", {}) or {},
                 "models": (structured or {}).get("models", []) or [],
                 "dashboard": (structured or {}).get("dashboard", {}) or {},
+                "adapters": _adapter_list_for_config(structured, path),
                 "raw": raw_text,
             }
         return await asyncio.to_thread(_load)

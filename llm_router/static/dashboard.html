@@ -109,6 +109,12 @@
   .fgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px}
   .model-card{border:1px solid var(--line);border-radius:9px;padding:12px;margin-bottom:12px;background:var(--bg)}
   .model-card h3{margin:0 0 10px;font-size:13px;display:flex;align-items:center;gap:8px}
+  .model-card.dragging{opacity:.45}
+  .model-card.drop-before{box-shadow:0 -3px 0 var(--accent)}
+  .model-card.drop-after{box-shadow:0 3px 0 var(--accent)}
+  .drag-handle{cursor:grab;color:var(--muted);font-size:15px;line-height:1;padding:2px 4px;touch-action:none}
+  .drag-handle:active{cursor:grabbing}
+  .card-move{padding:3px 8px;font-size:12px;line-height:1.2}
   .empty{color:var(--muted);padding:24px;text-align:center}
   .status{font-size:13px;padding:9px 12px;border-radius:8px;margin-top:10px;display:none}
   .status.ok{display:block;background:rgba(22,163,74,.15);color:var(--good)}
@@ -780,7 +786,11 @@ async function refreshModels(){
     return;
   }
   wrap.innerHTML='<table><thead><tr><th>Model</th><th>Size</th><th>Files</th><th style="text-align:right">Action</th></tr></thead><tbody>'
-    + d.models.map(m=>`<tr>
+    // Sort by the model's own name (after "org/"), not by author.
+    + [...d.models].sort((a,b)=>{
+        const an=a.repo_id.split('/').pop().toLowerCase(), bn=b.repo_id.split('/').pop().toLowerCase();
+        return an<bn?-1:an>bn?1:(a.repo_id<b.repo_id?-1:a.repo_id>b.repo_id?1:0);
+      }).map(m=>`<tr>
         <td><span class="mname" title="${esc(m.path)}">${esc(m.repo_id)}</span><br><span class="dim" style="font-size:11px">${esc(m.path)}</span></td>
         <td>${fmtBytes(m.size_bytes)}</td>
         <td>${m.files}</td>
@@ -1143,18 +1153,42 @@ let cfgData=null;
 function buildRunForm(){
   const f=$('#runForm'); f.innerHTML='';
   const models = (cfgData && cfgData.models) || [];
+  const adapters = (cfgData && cfgData.adapters) || [];
+  // LLMs to include: chat first, embedding last (stable within a kind).
+  const kindRank = m => (m.kind||'chat')==='embedding' ? 1 : 0;
+  const sortedModels = [...models].sort((a,b)=>kindRank(a)-kindRank(b));
   const names = models.map(m=>m.name);
   f.innerHTML = `
-    <div><label class="field">Port</label><input type="number" id="runPort" placeholder="e.g. 18591"></div>
-    <div style="grid-column:1/-1"><label class="field">LLMs to include</label>
-      <div class="fgrid" id="runModels"></div></div>
-    <div><label class="field">Default / active model</label><select id="runDefault"></select></div>
-    <div><label class="field">Preload default model</label>
-      <div class="switch"><input type="checkbox" id="runPreload" checked><span class="hint">preload</span></div></div>`;
+    <div class="row" style="margin-bottom:16px;align-items:flex-end">
+      <div style="flex:0 1 200px;min-width:140px"><label class="field">Port</label><input type="number" id="runPort" placeholder="e.g. 18591"></div>
+      <div style="flex:1;min-width:220px"><label class="field">Default / active model</label><select id="runDefault"></select></div>
+      <div style="flex:0 0 auto"><label class="field">Preload default model</label>
+        <div class="switch"><input type="checkbox" id="runPreload" checked><span class="hint">preload</span></div></div>
+    </div>
+    <div><label class="field">LLMs to include</label>
+      <div id="runModels"></div></div>
+    <div style="margin-top:14px"><label class="field">Adapters</label>
+      <div id="runAdapters"></div></div>`;
   const rm=$('#runModels');
-  models.forEach(m=>{ rm.insertAdjacentHTML('beforeend',
-    `<label class="switch"><input type="checkbox" class="runModel" value="${m.name}" checked> ${m.name} <span class="badge kind">${m.kind||'chat'}</span></label>`); });
-  if(!models.length) rm.innerHTML='<span class="hint">No models in the default config. Add some in the Config tab first.</span>';
+  if(sortedModels.length){
+    rm.innerHTML='<table><thead><tr><th style="width:56px">Include</th><th>Model</th><th>Kind</th></tr></thead><tbody>'
+      + sortedModels.map(m=>`<tr>
+          <td><input type="checkbox" class="runModel" value="${esc(m.name)}" checked title="Include ${esc(m.name)} in this instance"></td>
+          <td><span class="mname">${esc(m.name)}</span></td>
+          <td><span class="badge kind">${esc(m.kind||'chat')}</span></td></tr>`).join('') + '</tbody></table>';
+  } else {
+    rm.innerHTML='<span class="hint">No models in the default config. Add some in the Config tab first.</span>';
+  }
+  const ra=$('#runAdapters');
+  if(adapters.length){
+    ra.innerHTML='<table><thead><tr><th style="width:56px">Enable</th><th>Adapter</th><th>Kind</th></tr></thead><tbody>'
+      + adapters.map(a=>`<tr>
+          <td><input type="checkbox" class="runAdapter" data-name="${esc(a.name)}" ${a.enabled?'checked':''} data-initial="${a.enabled?'1':''}" title="${a.enabled?'Enabled (autostarts)':'Launch this adapter on the new instance'}"></td>
+          <td><span class="mname">${esc(a.name)}</span></td>
+          <td><span class="badge kind">${a.builtin?'builtin':'custom'}</span></td></tr>`).join('') + '</tbody></table>';
+  } else {
+    ra.innerHTML='<span class="hint">No adapters available.</span>';
+  }
   const rd=$('#runDefault');
   // The instance's default/active model must be a chat model — embedding
   // models can't be the default (the router keeps the active pointer on
@@ -1297,11 +1331,63 @@ function buildModelCards(models){
   const f=$('#modelsForm'); f.innerHTML='';
   if(!models.length) f.innerHTML='<div class="empty">No models yet — click "Add model".</div>';
   models.forEach(m=>f.appendChild(modelCard(m)));
+  refreshCardOrderButtons();
+}
+// Up/down arrows move a card one place; the first card's up and the last
+// card's down are greyed out (disabled). Re-run after every reorder.
+function refreshCardOrderButtons(){
+  const cards=$$('#modelsForm .model-card');
+  cards.forEach((c,i)=>{
+    const up=c.querySelector('[data-move="-1"]'), down=c.querySelector('[data-move="1"]');
+    if(up) up.disabled = i===0;
+    if(down) down.disabled = i===cards.length-1;
+  });
+}
+function moveModelCard(card, dir){
+  const sib = dir<0 ? card.previousElementSibling : card.nextElementSibling;
+  if(!sib || !sib.classList.contains('model-card')) return;
+  if(dir<0) $('#modelsForm').insertBefore(card, sib);
+  else $('#modelsForm').insertBefore(sib, card);
+  refreshCardOrderButtons();
+}
+// HTML5 drag & drop between cards (handle only, so the form fields stay
+// usable). Dropping above/below a card's midpoint inserts before/after it.
+let dragCard=null;
+function wireCardDrag(card){
+  const handle=card.querySelector('.drag-handle'); if(!handle) return;
+  card.draggable=false;
+  handle.addEventListener('mousedown',()=>{ card.draggable=true; });
+  handle.addEventListener('mouseup',()=>{ card.draggable=false; });
+  card.addEventListener('dragstart',e=>{ dragCard=card; card.classList.add('dragging'); e.dataTransfer.effectAllowed='move'; try{e.dataTransfer.setData('text/plain','');}catch(_){} });
+  card.addEventListener('dragend',()=>{
+    dragCard=null; card.classList.remove('dragging');
+    $$('#modelsForm .model-card').forEach(c=>c.classList.remove('drop-before','drop-after'));
+    refreshCardOrderButtons();
+  });
+  card.addEventListener('dragover',e=>{
+    if(!dragCard || dragCard===card) return;
+    e.preventDefault(); e.dataTransfer.dropEffect='move';
+    $$('#modelsForm .model-card').forEach(c=>c.classList.remove('drop-before','drop-after'));
+    const r=card.getBoundingClientRect();
+    card.classList.add(e.clientY < r.top + r.height/2 ? 'drop-before' : 'drop-after');
+  });
+  card.addEventListener('dragleave',()=>card.classList.remove('drop-before','drop-after'));
+  card.addEventListener('drop',e=>{
+    e.preventDefault();
+    if(!dragCard || dragCard===card) return;
+    const r=card.getBoundingClientRect();
+    if(e.clientY < r.top + r.height/2) $('#modelsForm').insertBefore(dragCard, card);
+    else $('#modelsForm').insertBefore(card, dragCard);
+    refreshCardOrderButtons();
+  });
 }
 function modelCard(m){
   m=m||{env:{}};
   const div=document.createElement('div'); div.className='model-card';
-  const head=`<h3><span class="dim" data-hd>${m.name||'new model'}</span>
+  const head=`<h3><span class="drag-handle" title="Drag to reorder">⠿</span><span class="dim" data-hd>${m.name||'new model'}</span>
+    <span class="spacer"></span>
+    <button class="btn ghost sm card-move" data-move="-1" title="Move above the previous model">▲</button>
+    <button class="btn ghost sm card-move" data-move="1" title="Move below the next model">▼</button>
     <button class="btn danger sm" data-rm>Remove</button></h3>`;
   let grid='<div class="fgrid">';
   modelFields().forEach(([key,label,tip,type])=>{
@@ -1333,7 +1419,10 @@ function modelCard(m){
   div.querySelector('[data-rm]').addEventListener('click',()=>{
     const f=$('#modelsForm'); if($$('.model-card',f).length<=1){} div.remove();
     if(!$$('.model-card',f).length) f.innerHTML='<div class="empty">No models yet — click "Add model".</div>';
+    refreshCardOrderButtons();
   });
+  div.querySelectorAll('[data-move]').forEach(b=>b.addEventListener('click',()=>moveModelCard(div, Number(b.dataset.move))));
+  wireCardDrag(div);
   return div;
 }
 function collectStructured(){
@@ -1394,6 +1483,7 @@ function collectStructured(){
 $('#addModelBtn').addEventListener('click',()=>{
   const f=$('#modelsForm'); const empty=$('.empty',f); if(empty) empty.remove();
   f.appendChild(modelCard({}));
+  refreshCardOrderButtons();
 });
 
 /* --------------------------- config: save ----------------------------- */
@@ -1441,9 +1531,20 @@ $('#runBtn').addEventListener('click', async ()=>{
   const body={port, models, default_model:$('#runDefault').value, preload:$('#runPreload').checked};
   try{
     const res=await jsend('/api/run-instance',body);
-    if(res.ok) showStatus($('#runStatus'),true,`Started instance on :${res.port} (launch pid ${res.launch_pid}). It will appear in Overview shortly.`);
+    if(res.ok){
+      showStatus($('#runStatus'),true,`Started instance on :${res.port} (launch pid ${res.launch_pid}). It will appear in Overview shortly.`);
+      // Adapters: only reconcile toggles the user changed vs the config's
+      // initial state — a checked adapter that was already enabled
+      // autostarts on boot; a checked one that was off is enabled + started
+      // on the new instance, and an unchecked one that was on is disabled.
+      const changed=$$('.runAdapter').filter(cb=>cb.checked !== (cb.dataset.initial==='1'));
+      for(const cb of changed){
+        try{ await jsend('/api/adapters/toggle',{port:res.port, name:cb.dataset.name, enabled:cb.checked}); }
+        catch(e){ /* config write still happened server-side; autostart covers boot */ }
+      }
+      setTimeout(refreshOverview, 1000);
+    }
     else showStatus($('#runStatus'),false,res.error||'failed to start');
-    if(res.ok) setTimeout(refreshOverview, 1000);
   }catch(e){ showStatus($('#runStatus'),false,String(e)); }
   btn.disabled=false;
 });

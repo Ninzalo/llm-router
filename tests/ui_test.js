@@ -56,6 +56,9 @@ function makeData(running) {
           context_length: 8192, env: { FOO: "bar" } }
       ],
       dashboard: { host: "127.0.0.1", port: 18930, browser: false },
+      adapters: [
+        { name: "codex", enabled: false, builtin: true }
+      ],
       raw: "router:\n  port: 18590\n"
     },
     logs: { logs: [
@@ -658,6 +661,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("models: rows rendered from /api/models",
     /unsloth\/Qwen3\.8-27B-GGUF/.test(dM.querySelector("#modelsList").textContent)
     && /Qwen\/Qwen3-Embedding-0\.6B-GGUF/.test(dM.querySelector("#modelsList").textContent));
+  check("models: sorted by model name (not author) — Qwen3-Embedding before Qwen3.8",
+    dM.querySelector("#modelsList").textContent.indexOf("Qwen/Qwen3-Embedding-0.6B-GGUF")
+    < dM.querySelector("#modelsList").textContent.indexOf("unsloth/Qwen3.8-27B-GGUF"));
   check("models: sizes formatted (16 MB, 512 MB)",
     /16 MB/.test(dM.querySelector("#modelsList").textContent)
     && /512 MB/.test(dM.querySelector("#modelsList").textContent));
@@ -668,11 +674,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     trashBtns.length === 2 && trashBtns.every(b => b.closest("tr").lastElementChild === b.closest("td")));
   check("models: trash buttons carry the repo_id",
     trashBtns.map(b => b.dataset.delModel).join(",")
-    === "unsloth/Qwen3.8-27B-GGUF,Qwen/Qwen3-Embedding-0.6B-GGUF");
+    === "Qwen/Qwen3-Embedding-0.6B-GGUF,unsloth/Qwen3.8-27B-GGUF");
   // Cancelled confirm: no delete POST, row stays.
+  const unslothTrash = trashBtns.find(b => b.dataset.delModel === "unsloth/Qwen3.8-27B-GGUF");
   let confirmMsg = "";
   domM.window.confirm = (msg) => { confirmMsg = msg; return false; };
-  trashBtns[0].click();
+  unslothTrash.click();
   await sleep(100);
   check("models: confirm dialog names the model and warns IRREVERSIBLE",
     /unsloth\/Qwen3\.8-27B-GGUF/.test(confirmMsg) && /IRREVERSIBLE/.test(confirmMsg)
@@ -682,7 +689,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("models: cancelled row stays in the list", /unsloth\/Qwen3\.8-27B-GGUF/.test(dM.querySelector("#modelsList").textContent));
   // Confirmed: delete POST with the repo_id, row removed after refresh.
   domM.window.confirm = () => true;
-  trashBtns[0].click();
+  unslothTrash.click();
   await sleep(300);
   check("models: confirmed trash POSTs /api/models/delete with repo_id",
     M.calls.some(c => c.url === "/api/models/delete" && c.method === "POST" && c.body && c.body.repo_id === "unsloth/Qwen3.8-27B-GGUF"));
@@ -698,6 +705,94 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("models: manual Refresh re-fetches /api/models",
     M.calls.filter(c => c.url === "/api/models").length > beforeRefresh);
   domM.window.close();
+
+  /* ---------- Scenario R: Config reorder + Run Instance layout/adapters ---------- */
+  console.log("\nScenario R: Config card reorder + Run Instance layout");
+  const R = makeData(true);
+  const domR = buildDom(R);
+  const dR = domR.window.document;
+  await sleep(400);
+  const cardNames = () => Array.from(dR.querySelectorAll("#modelsForm .model-card"))
+    .map(c => (c.querySelector('[data-mf="name"]') || {}).value);
+  const cardUp = i => dR.querySelectorAll("#modelsForm .model-card")[i].querySelector('[data-move="-1"]');
+  const cardDown = i => dR.querySelectorAll("#modelsForm .model-card")[i].querySelector('[data-move="1"]');
+  check("config: cards start in config order", JSON.stringify(cardNames()) === JSON.stringify(["qwen-local", "embed-local"]), JSON.stringify(cardNames()));
+  check("config: first card up-arrow greyed out (disabled), down enabled",
+    cardUp(0).disabled && !cardDown(0).disabled);
+  check("config: last card down-arrow greyed out (disabled), up enabled",
+    cardDown(1).disabled && !cardUp(1).disabled);
+  check("config: every card has a drag handle", dR.querySelectorAll("#modelsForm .drag-handle").length === 2);
+  cardDown(0).click();   // move qwen-local below embed-local
+  check("config: down-arrow moves the card below the next model",
+    JSON.stringify(cardNames()) === JSON.stringify(["embed-local", "qwen-local"]), JSON.stringify(cardNames()));
+  check("config: arrow states refresh after a move",
+    cardUp(0).disabled && cardDown(0).disabled === false && cardUp(1).disabled === false && cardDown(1).disabled);
+  cardUp(1).click();     // move it back up
+  check("config: up-arrow moves the card above the previous model",
+    JSON.stringify(cardNames()) === JSON.stringify(["qwen-local", "embed-local"]), JSON.stringify(cardNames()));
+  // Drag & drop: drag qwen-local onto embed-local's lower half (drop-after).
+  const [srcCard, dstCard] = dR.querySelectorAll("#modelsForm .model-card");
+  const dt = { effectAllowed: '', dropEffect: '', setData() {} };  // jsdom has no DataTransfer
+  const mkDrag = (type, target, clientY) => {
+    const ev = new domR.window.Event(type, {bubbles: true, cancelable: true});
+    Object.defineProperty(ev, 'dataTransfer', {value: dt});
+    Object.defineProperty(ev, 'clientY', {value: clientY});
+    target.dispatchEvent(ev);
+  };
+  mkDrag('dragstart', srcCard, 0);
+  mkDrag('dragover', dstCard, 10000);   // below midpoint -> drop-after
+  mkDrag('drop', dstCard, 10000);
+  mkDrag('dragend', srcCard, 0);
+  check("config: drag-and-drop reorders cards",
+    JSON.stringify(cardNames()) === JSON.stringify(["embed-local", "qwen-local"]), JSON.stringify(cardNames()));
+  domR.window.close();
+
+  // Run Instance: top row inline (Port | Default | Preload), kind-sorted
+  // LLMs table, Adapters table at the end.
+  const R2 = makeData(true);
+  // deliberately unsorted: embedding first, then two chat models
+  R2.config.models = [
+    { name: "r-emb", command: "x", kind: "embedding", env: {} },
+    { name: "r-chat-a", command: "x", kind: "chat", env: {} },
+    { name: "r-chat-b", command: "x", kind: "chat", env: {} }
+  ];
+  const domR2 = buildDom(R2);
+  const dR2 = domR2.window.document;
+  await sleep(400);
+  const runRows = Array.from(dR2.querySelectorAll("#runModels tbody tr"))
+    .map(tr => tr.querySelector(".runModel").value);
+  check("run: LLMs rendered as a table with toggles",
+    dR2.querySelectorAll("#runModels tbody tr").length === 3
+    && dR2.querySelectorAll("#runModels .runModel").length === 3);
+  check("run: LLMs sorted chat first, embedding last",
+    JSON.stringify(runRows) === JSON.stringify(["r-chat-a", "r-chat-b", "r-emb"]), JSON.stringify(runRows));
+  check("run: no Size/Files columns in the LLMs table",
+    !/Size|Files/.test(dR2.querySelector("#runModels").textContent));
+  const topRow = dR2.querySelector("#runPort").closest(".row");
+  check("run: Port, Default and Preload are in one inline row",
+    !!topRow && !!topRow.querySelector("#runDefault") && !!topRow.querySelector("#runPreload"));
+  const adapterRows = Array.from(dR2.querySelectorAll("#runAdapters tbody tr"));
+  check("run: Adapters list rendered after the LLMs, with a toggle",
+    !!dR2.querySelector("#runAdapters") && adapterRows.length === 1
+    && !!adapterRows[0].querySelector(".runAdapter")
+    && dR2.querySelector("#runForm").textContent.indexOf("LLMs to include")
+      < dR2.querySelector("#runForm").textContent.indexOf("Adapters"));
+  // Launch: check the codex toggle (initially off), run the instance, and
+  // expect a toggle POST for codex on the new port.
+  const codexToggle = dR2.querySelector('#runAdapters .runAdapter[data-name="codex"]');
+  check("run: codex toggle starts unchecked (disabled in config)",
+    !!codexToggle && !codexToggle.checked);
+  codexToggle.checked = true;
+  dR2.querySelector("#runBtn").click();
+  await sleep(300);
+  check("run: started instance POSTs /api/run-instance",
+    R2.calls.some(c => c.url === "/api/run-instance" && c.method === "POST"));
+  check("run: checked adapter is launched via /api/adapters/toggle on the new port",
+    R2.calls.some(c => c.url === "/api/adapters/toggle" && c.method === "POST"
+      && c.body && c.body.name === "codex" && c.body.enabled === true
+      && c.body.port === 18591),
+    JSON.stringify(R2.calls.filter(c => c.url.includes("toggle"))));
+  domR2.window.close();
 
   /* ---------- Scenario E: transient starting/stopping tags ---------- */
   console.log("\nScenario E: yellow starting/stopping tags on the overview");
