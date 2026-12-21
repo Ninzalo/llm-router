@@ -133,6 +133,20 @@ def port_in_use(port: int) -> bool:
         return True
 
 
+def suggest_download_port(start: int = 18080, span: int = 100) -> int:
+    """First free port in ``start..start+span-1`` (for download commands).
+
+    The Download constructor no longer asks the user for a port: the
+    backend picks one here so the generated command never collides with a
+    running instance. Falls back to ``start`` if the whole range is busy
+    (the safety check will then report it instead of starting blind).
+    """
+    for port in range(start, start + span):
+        if not port_in_use(port):
+            return port
+    return start
+
+
 def _require_port(port) -> int:
     try:
         port = int(port)

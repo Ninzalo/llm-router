@@ -1442,13 +1442,15 @@ def build_dashboard_app() -> FastAPI:
                              port: str = ""):
         """Build (and safety-check) a constructor command without starting it.
 
-        Used by the Download tab's live preview. Returns the built command
-        plus any validation error (unsupported engine, binary missing,
-        explicit port already in use) so the UI can warn before Start.
+        Used by the Download tab's live preview. Host is always the loopback
+        and, when no port is given, the backend picks a free one — the user
+        never types them. Returns the built command plus any validation
+        error (unsupported engine, binary missing, port already in use) so
+        the UI can warn before Start.
         """
-        from .download import build_download_command, validate_download_command
+        from .download import build_download_command, suggest_download_port, validate_download_command
         try:
-            p = int(port) if str(port).strip() else None
+            p = int(port) if str(port).strip() else suggest_download_port()
         except ValueError:
             return JSONResponse({"ok": False, "command": None, "error": f"invalid port {port!r}"})
         try:
@@ -1468,7 +1470,7 @@ def build_dashboard_app() -> FastAPI:
         "port", "name"}`` — which is built into a command first. Both go
         through the engine/port safety check; a refusal is a 409.
         """
-        from .download import build_download_command, validate_download_command
+        from .download import build_download_command, suggest_download_port, validate_download_command
         if not isinstance(req, dict):
             return JSONResponse({"error": "json body required"}, status_code=400)
         command = req.get("command")
@@ -1476,9 +1478,12 @@ def build_dashboard_app() -> FastAPI:
             pass  # explicit command below
         elif req.get("engine") or req.get("model"):
             try:
+                # Host/port are backend-chosen (loopback + first free port)
+                # unless the caller explicitly overrides them.
                 command = build_download_command(
                     req.get("engine") or "", req.get("model") or "",
-                    host=req.get("host") or "127.0.0.1", port=req.get("port"))
+                    host=req.get("host") or "127.0.0.1",
+                    port=req.get("port") or suggest_download_port())
             except ValueError as e:
                 return JSONResponse({"error": str(e)}, status_code=400)
         else:

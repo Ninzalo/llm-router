@@ -106,6 +106,7 @@
   input[type=checkbox]:disabled{opacity:.45;cursor:not-allowed;filter:grayscale(.4)}
   input[type=checkbox]:checked::before{transform:translateX(18px)}
   input[type=checkbox]:focus-visible{box-shadow:0 0 0 3px rgba(52,199,89,.45)}
+  #tab-download select, #tab-download input[type="text"], #tab-download input[type="number"]{height:36px;box-sizing:border-box}
   .fgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px}
   .model-card{border:1px solid var(--line);border-radius:9px;padding:12px;margin-bottom:12px;background:var(--bg)}
   .model-card h3{margin:0 0 10px;font-size:13px;display:flex;align-items:center;gap:8px}
@@ -190,7 +191,7 @@
     <div class="card">
       <h2>Run a new instance <span class="tip" data-tip="Launch a NEW router instance on a fresh port. It reuses LLMs that are already configured in the default config — pick which ones to include and which is the default/active one. The default config itself is not modified.">?</span></h2>
       <div class="meta">The instance gets its own generated config under the state dir; the default config is left untouched.</div>
-      <div class="fgrid" id="runForm"></div>
+      <div id="runForm"></div>
       <div class="row" style="margin-top:14px">
         <button class="btn" id="runBtn">▶ Run instance</button>
         <span class="hint" id="runHint"></span>
@@ -263,13 +264,12 @@
     <div class="card">
       <h2>Download models <span class="tip" data-tip="Run a download command (splash serve / llama serve / hf download …) and it is stopped as soon as its server step begins — only the download work happens, so no server is left holding RAM or a port. Several downloads can run at once; click Log on a row to watch its output.">?</span></h2>
       <div class="meta">Build a download command below (engine + model), or paste an explicit command. The command is stopped as soon as its server step begins — only the download work happens, so no server is left holding RAM or a port. splash is stopped at the start of its serve phase (after the download, before warm-up). The server step is detected by a server-ready marker or by the process opening a listening socket; commands that exit on their own (hf download) run to completion. Several downloads can run at once; click Log on a row to watch its output. Only splash, llama.cpp and hf are supported, and a command naming a port that is already in use is refused.</div>
-      <div class="row" style="flex-wrap:wrap;gap:6px;align-items:flex-end">
+      <div class="row" style="flex-wrap:wrap;gap:6px;align-items:flex-start">
         <div style="min-width:170px"><label class="field">Engine</label><select id="dlEngine"></select></div>
         <div style="flex:1;min-width:280px"><label class="field">Model name</label><input type="text" id="dlModel" spellcheck="false" placeholder="org/repo:QUANT  ·  e.g. unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M"></div>
-        <div style="width:140px"><label class="field">Host</label><input type="text" id="dlHost" value="127.0.0.1" spellcheck="false"></div>
-        <div style="width:110px"><label class="field">Port</label><input type="number" id="dlPort" value="18080"></div>
       </div>
-      <div class="meta" style="margin-top:10px">Command preview: <code id="dlPreview" style="word-break:break-all">(enter a model name)</code> <span id="dlPreviewErr" style="color:var(--bad)"></span></div>
+      <div class="meta" style="margin-top:10px">Command preview: <code id="dlPreview" style="word-break:break-all">(enter a model name)</code> <span id="dlPreviewErr" style="color:var(--bad)"></span><br>
+      <span class="hint">Host (127.0.0.1) and a free port are chosen automatically for splash/llama.cpp; hf needs neither.</span></div>
       <div class="row" style="flex-wrap:wrap;gap:6px;margin-top:10px">
         <input type="text" id="dlCommand" style="flex:1;min-width:320px" spellcheck="false" placeholder="…or paste an explicit command (optional): splash serve --model … --port 8080">
         <input type="text" id="dlName" style="width:170px" spellcheck="false" placeholder="name (optional)">
@@ -875,12 +875,10 @@ async function loadDlEngines(){
 async function refreshDlPreview(){
   const model=$('#dlModel').value.trim();
   const engine=$('#dlEngine').value;
-  const isHf = engine==='hf';   // hf has no server step: host/port don't apply
-  $('#dlHost').disabled=isHf; $('#dlPort').disabled=isHf;
   const prev=$('#dlPreview'), err=$('#dlPreviewErr');
   if(!model){ prev.textContent='(enter a model name)'; err.textContent=''; return; }
-  const q=new URLSearchParams({engine, model, host:$('#dlHost').value.trim()||'127.0.0.1',
-    port: isHf?'':($('#dlPort').value||'')});
+  // Host/port are backend-chosen (loopback + first free port).
+  const q=new URLSearchParams({engine, model});
   let d; try{ d=await jget('/api/downloads/preview?'+q.toString()); }catch(e){ return; }
   prev.textContent=d.command||'(enter a model name)';
   err.textContent=d.error||'';
@@ -891,13 +889,8 @@ async function startDownload(){
   let body;
   if(cmd){ body={command:cmd, name:$('#dlName').value.trim()||null}; }
   else if(model){
+    // Host/port are backend-chosen (loopback + first free port).
     body={engine:$('#dlEngine').value, model, name:$('#dlName').value.trim()||null};
-    if($('#dlEngine').value!=='hf'){
-      body.host=$('#dlHost').value.trim()||'127.0.0.1';
-      const p=Number($('#dlPort').value);
-      if(!p){ showStatus($('#dlStatus'),false,'Enter a port for this engine (host/port are set explicitly).'); return; }
-      body.port=p;
-    }
   } else { showStatus($('#dlStatus'),false,'Enter a model name (or paste an explicit command) first.'); return; }
   let d; try{ d=await jsend('/api/downloads',body); }
   catch(e){ showStatus($('#dlStatus'),false,'start failed: '+e); return; }
@@ -948,7 +941,7 @@ $('#dlStart').addEventListener('click',startDownload);
 $('#dlClear').addEventListener('click',clearHistory);
 $('#dlCommand').addEventListener('keydown',e=>{ if(e.key==='Enter') startDownload(); });
 $('#dlModel').addEventListener('keydown',e=>{ if(e.key==='Enter') startDownload(); });
-['dlEngine','dlModel','dlHost','dlPort'].forEach(id=>{
+['dlEngine','dlModel'].forEach(id=>{
   document.getElementById(id).addEventListener('input',refreshDlPreview);
   document.getElementById(id).addEventListener('change',refreshDlPreview);
 });
@@ -1431,10 +1424,11 @@ function wireCardDrag(card){
 function modelCard(m){
   m=m||{env:{}};
   const div=document.createElement('div'); div.className='model-card';
-  const head=`<h3><span class="drag-handle" title="Drag to reorder">⠿</span><span class="dim" data-hd>${m.name||'new model'}</span>
-    <span class="spacer"></span>
+  const head=`<h3><span class="drag-handle" title="Drag to reorder">⠿</span>
     <button class="btn ghost sm card-move" data-move="-1" title="Move above the previous model">▲</button>
     <button class="btn ghost sm card-move" data-move="1" title="Move below the next model">▼</button>
+    <span class="dim" data-hd>${m.name||'new model'}</span>
+    <span class="spacer"></span>
     <button class="btn danger sm" data-rm>Remove</button></h3>`;
   let grid='<div class="fgrid">';
   modelFields().forEach(([key,label,tip,type])=>{

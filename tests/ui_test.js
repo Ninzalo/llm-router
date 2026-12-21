@@ -181,7 +181,7 @@ function buildDom(data) {
         else if (String(url).startsWith("/api/downloads/preview?")) {
           const q = new URLSearchParams(String(url).split("?")[1]);
           const engine = q.get("engine") || "", model = q.get("model") || "",
-                host = q.get("host") || "127.0.0.1", port = q.get("port");
+                host = q.get("host") || "127.0.0.1", port = q.get("port") || "18080";
           if (!model) out = { ok: false, command: null, error: "model name is required" };
           else if (engine === "hf") out = { ok: true, command: "hf download " + model.replace(/^hf:\/\//, "").split(":")[0], engine, port: null, error: null };
           else if (!["splash", "llama"].includes(engine) || !port) out = { ok: false, command: null, error: "bad preview" };
@@ -739,6 +739,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("config: last card down-arrow greyed out (disabled), up enabled",
     cardDown(1).disabled && !cardUp(1).disabled);
   check("config: every card has a drag handle", dR.querySelectorAll("#modelsForm .drag-handle").length === 2);
+  check("config: arrows sit between the drag handle and the model name",
+    Array.from(dR.querySelectorAll("#modelsForm .model-card")).every(c => {
+      const kids = [...c.querySelector("h3").children];
+      const h = kids.findIndex(el => el.classList.contains("drag-handle"));
+      const up = kids.findIndex(el => el.dataset.move === "-1");
+      const down = kids.findIndex(el => el.dataset.move === "1");
+      const name = kids.findIndex(el => el.dataset.hd !== undefined);
+      return h === 0 && up === 1 && down === 2 && name === 3;
+    }));
   cardDown(0).click();   // move qwen-local below embed-local
   check("config: down-arrow moves the card below the next model",
     JSON.stringify(cardNames()) === JSON.stringify(["embed-local", "qwen-local"]), JSON.stringify(cardNames()));
@@ -785,6 +794,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     JSON.stringify(runRows) === JSON.stringify(["r-chat-a", "r-chat-b", "r-emb"]), JSON.stringify(runRows));
   check("run: no Size/Files columns in the LLMs table",
     !/Size|Files/.test(dR2.querySelector("#runModels").textContent));
+  check("run: form stacks full-width sections (not a multi-column grid)",
+        !dR2.querySelector("#runForm").classList.contains("fgrid"));
   const topRow = dR2.querySelector("#runPort").closest(".row");
   check("run: Port, Default and Preload are in one inline row",
     !!topRow && !!topRow.querySelector("#runDefault") && !!topRow.querySelector("#runPreload"));
@@ -1195,36 +1206,27 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   dDl.querySelector("#dlModel").value = "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M";
   dDl.querySelector("#dlModel").dispatchEvent(new wDl.Event("input", {bubbles: true}));
   await sleep(200);
-  check("downloads: preview builds a splash command with explicit host+port",
+  check("downloads: preview builds a splash command with backend-chosen host+port",
         dDl.querySelector("#dlPreview").textContent
           === "splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M --host 127.0.0.1 --port 18080",
         dDl.querySelector("#dlPreview").textContent);
-  // busy port: preview warns, and Start surfaces the server's 409 via the stub
-  dDl.querySelector("#dlPort").value = "18590";
-  dDl.querySelector("#dlPort").dispatchEvent(new wDl.Event("input", {bubbles: true}));
-  await sleep(200);
-  check("downloads: busy port flagged in the preview error",
-        /port 18590 is already in use/.test(dDl.querySelector("#dlPreviewErr").textContent),
-        dDl.querySelector("#dlPreviewErr").textContent);
-  dDl.querySelector("#dlPort").value = "18080";
-  dDl.querySelector("#dlPort").dispatchEvent(new wDl.Event("input", {bubbles: true}));
+  check("downloads: no manual host/port inputs (backend chooses them)",
+        !dDl.querySelector("#dlHost") && !dDl.querySelector("#dlPort"));
   dDl.querySelector("#dlStart").click();
   await sleep(250);
-  check("downloads: constructor Start POSTs engine+model+host+port (no command)",
+  check("downloads: constructor Start POSTs engine+model only (no command/host/port)",
         DL.calls.some(c => c.url === "/api/downloads" && c.method === "POST"
           && c.body && c.body.engine === "splash"
           && c.body.model === "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M"
-          && c.body.host === "127.0.0.1" && c.body.port === 18080
-          && !("command" in c.body)),
+          && !("command" in c.body) && !("host" in c.body) && !("port" in c.body)),
         JSON.stringify(DL.calls.filter(c => c.url === "/api/downloads").pop()));
-  // hf has no host/port step: inputs disable, preview is a bare hf download
+  // hf previews a bare download; the model field is cleared after a start.
   dDl.querySelector("#dlEngine").value = "hf";
   dDl.querySelector("#dlModel").value = "org/repo:Q4_K_M";
   dDl.querySelector("#dlEngine").dispatchEvent(new wDl.Event("change", {bubbles: true}));
   await sleep(200);
-  check("downloads: hf disables host/port and previews 'hf download org/repo'",
-        dDl.querySelector("#dlHost").disabled && dDl.querySelector("#dlPort").disabled
-        && dDl.querySelector("#dlPreview").textContent === "hf download org/repo",
+  check("downloads: hf previews 'hf download org/repo'",
+        dDl.querySelector("#dlPreview").textContent === "hf download org/repo",
         dDl.querySelector("#dlPreview").textContent);
   // log viewer: clicking Log shows the tail pre with the command's output
   dDl.querySelector('#dlList [data-dl-log="dl-1"]').click();

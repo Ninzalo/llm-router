@@ -38,7 +38,7 @@ from unittest import mock
 from llm_router.download import (
     TERMINAL_STATES, DownloadManager, build_download_command, detect_engine,
     derive_name, installed_engines, parse_command_port, port_in_use,
-    validate_download_command,
+    suggest_download_port, validate_download_command,
 )
 
 failures = 0
@@ -315,6 +315,12 @@ def main():
     finally:
         bound.close()
     check(not port_in_use(free_port()), "port_in_use: free port is free")
+    sug = suggest_download_port()
+    check(18080 <= sug < 18180 and not port_in_use(sug),
+          "suggest_download_port: first free port in the download range", str(sug))
+    with mock.patch.object(DL, "port_in_use", lambda p: p == 18080):
+        check(suggest_download_port() == 18081,
+              "suggest_download_port: skips a busy port")
     check(build_download_command("splash", "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M", port=18080)
           == "splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M --host 127.0.0.1 --port 18080",
           "build: splash sets host+port explicitly")
