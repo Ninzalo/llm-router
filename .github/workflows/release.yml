@@ -81,6 +81,9 @@ jobs:
       - name: Update CLI (fake local origin, hermetic)
         run: python tests/test_update_cli.py
 
+      - name: Forward gate (concurrent shared-port switches, no model_not_found)
+        run: python tests/test_forward_gate.py
+
       - name: Model downloads (DownloadManager + CLI surface)
         run: python tests/test_download.py
 

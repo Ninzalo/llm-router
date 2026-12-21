@@ -48,6 +48,15 @@ class ModelManager:
         self.log_fds: dict[str, object] = {}
         self.active: Optional[str] = None
         self.lock = asyncio.Lock()
+        # Serializes ensure_active() + upstream send initiation in the proxy
+        # path. Several configured models share one backend port (e.g. splash
+        # :8080): without this, two concurrent requests for different models
+        # race — one activates, the other switches, then the first forwards
+        # its upstream_model to a backend now serving the second model and
+        # gets model_not_found. The gate is released as soon as the upstream
+        # *headers* arrive (inside _forward); streaming the body stays
+        # ungated so generations never block activations.
+        self.forward_gate = asyncio.Lock()
         self._inflight: dict[str, int] = {}   # in-flight proxied requests per model
         self._last_answered: dict[str, float] = {}  # monotonic ts: last answered prompt (or ready)
         self._idle_task: Optional[asyncio.Task] = None
