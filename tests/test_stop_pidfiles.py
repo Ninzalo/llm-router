@@ -36,7 +36,15 @@ def check(cond, label, detail=""):
 
 
 def _sleep():
-    p = subprocess.Popen(["/bin/sleep", "30"])
+    # Own session: cmd_stop's SIGKILL escalation uses killpg(), which must
+    # target ONLY this fake router. Without start_new_session the fake
+    # shares the test shell's process group on Linux CI runners (no job
+    # control) and killpg kills the test itself. A reaper thread reaps the
+    # child as soon as it dies, so cmd_stop's _pid_alive poll sees the
+    # death immediately instead of waiting out the full grace on a zombie.
+    import threading
+    p = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+    threading.Thread(target=p.wait, daemon=True).start()
     return p
 
 
