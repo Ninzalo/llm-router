@@ -534,6 +534,22 @@ function renderInstance(inst){
   } else {
     html += `<div class="hint" style="margin-top:8px">No model data (instance not reachable).</div>`;
   }
+  // Adapters tied to this instance — backend sends only ACTIVE (running)
+  // ones, so the section appears only when at least one adapter is up.
+  const adapters=(inst.adapters||[]).filter(a=>a && a.running);
+  if(adapters.length){
+    html += `<div class="inst-adapters" style="margin-top:12px">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:6px">Adapters</div>
+      <table><thead><tr><th>Adapter</th><th>Base URL</th><th>Status</th></tr></thead><tbody>`;
+    adapters.forEach(a=>{
+      html += `<tr>
+        <td><span class="mname">${esc(a.name)}</span></td>
+        <td class="dim">${esc(a.base_url||'')}</td>
+        <td><span class="badge running"><span class="dot"></span>running</span>${a.external?' <span class="hint">external</span>':''}${a.state?' <span class="hint">'+esc(a.state)+'</span>':''}${a.pid?' <span class="hint">pid '+a.pid+'</span>':''}</td>
+      </tr>`;
+    });
+    html += `</tbody></table></div>`;
+  }
   div.innerHTML = html;
   const stopBtn=div.querySelector('[data-stop]');
   if(stopBtn) stopBtn.addEventListener('click',()=>stopInstance(inst.port));

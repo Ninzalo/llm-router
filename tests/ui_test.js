@@ -33,6 +33,10 @@ function makeData(running) {
           { name: "embed-local", kind: "embedding", external: true, port: 18502, pid: 222, active: false, running: false,
             context_length: 4096,
             llm: { pp_current: null, tg_current: null, pp_avg: null, tg_avg: null } }
+        ],
+        adapters: [
+          { name: "codex", base_url: "http://127.0.0.1:9100", port: 9100, listen: "0.0.0.0",
+            running: true, state: null, managed: true, external: false, pid: 4242 }
         ]
       }],
       suggested_port: 18591, version: "0.1"
@@ -270,6 +274,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     check("mouseout hides the ratebox", rateboxEl.style.display === 'none', "display=" + rateboxEl.style.display);
   }
   check("embedding row present", /embed-local/.test(card.textContent));
+  // Adapters tied to the running instance: active (running) ones show with
+  // their base_url under the instance card.
+  const adSec = card.querySelector('.inst-adapters');
+  check("overview: adapters section shown when an adapter is active", !!adSec && /Adapters/.test(adSec.textContent));
+  check("overview: adapters section lists codex with its base_url",
+    !!adSec && /codex/.test(adSec.textContent) && /http:\/\/127\.0\.0\.1:9100/.test(adSec.textContent),
+    adSec ? adSec.textContent : "(no section)");
+  check("overview: adapters section is inside the instance card, below the models table",
+    !!adSec && !!card.querySelector('table') && (card.querySelector('table').compareDocumentPosition(adSec) & 4) !== 0);
   const activeBadge = d.querySelector('#instances .badge.active');
   check("task1: active badge itself carries no ? tooltip", !!activeBadge && activeBadge.querySelectorAll('.tip').length === 0);
   // Stop-instance button (new feature)
@@ -579,6 +592,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("dismiss: pop-up faded out (no longer .shown) after instance start", !dD.querySelector("#noInstPop").classList.contains("shown"));
   check("dismiss: pop-up out of the flow (no longer .on) after fade", !dD.querySelector("#noInstPop").classList.contains("on"));
   check("dismiss: running banner shown after instance start", (dD.querySelector("#banner").className || "").includes("run"));
+  check("dismiss: no adapters section when instance reports no adapters", !dD.querySelector('#instances .inst-adapters'));
   domD.window.close();
 
   /* ---------- Scenario E: transient starting/stopping tags ---------- */
@@ -1014,7 +1028,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const domS = buildDom(S);
     const dS = domS.window.document;
     await sleep(500); // let init() resolve /api/instances and render Overview
-    const rows = [...dS.querySelectorAll("#instances tbody tr")].map(tr => {
+    const rows = [...dS.querySelectorAll("#instances tbody tr")]
+      .filter(tr => { const th = tr.closest("table")?.querySelector("th"); return th && th.textContent.trim() === "Model"; })
+      .map(tr => {
       const cells = [...tr.children].map(td => td.textContent.trim());
       return { name: cells[0], ctx: cells[1], kind: cells[2] };
     });

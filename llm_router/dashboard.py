@@ -597,9 +597,40 @@ def build_dashboard_app() -> FastAPI:
                 "port": port, "host": host, "base_url": base_url,
                 "pid": inst["pid"], "sources": inst["sources"],
                 "reached": reached, "active": None, "ready": False,
-                "router": None, "models": [], "router_log": os.fspath(_log_file(port)),
+                "router": None, "models": [], "adapters": [],
+                "router_log": os.fspath(_log_file(port)),
             }
             if status:
+                # Adapters tied to this instance (proxied /admin/adapters).
+                # Only ACTIVE (running) ones are included — the Overview
+                # shows the section only when this list is non-empty. A
+                # failed/stale adapters call leaves it empty rather than
+                # failing the whole instance gather.
+                try:
+                    ar = httpx.get(base + "/admin/adapters", timeout=3.0)
+                    if ar.status_code == 200:
+                        for a in ar.json().get("adapters", []):
+                            if not isinstance(a, dict) or not a.get("running"):
+                                continue
+                            listen = a.get("listen") or host
+                            # A wildcard bind isn't dialable; show the
+                            # instance's own host (adapters are reachable
+                            # there) instead of 0.0.0.0.
+                            if listen in ("0.0.0.0", "::", "*"):
+                                listen = host
+                            entry["adapters"].append({
+                                "name": a.get("name"),
+                                "base_url": f"http://{listen}:{a.get('port')}",
+                                "port": a.get("port"),
+                                "listen": a.get("listen"),
+                                "running": True,
+                                "state": a.get("state"),
+                                "managed": a.get("managed"),
+                                "external": a.get("external"),
+                                "pid": a.get("pid"),
+                            })
+                except Exception:
+                    pass
                 active = status.get("active")
                 entry["active"] = active
                 entry["ready"] = bool(active)
