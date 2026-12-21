@@ -274,7 +274,11 @@
       <div class="row" style="flex-wrap:wrap;gap:6px;margin-top:10px">
         <input type="text" id="dlCommand" style="flex:1;min-width:320px" spellcheck="false" placeholder="…or paste an explicit command (optional): splash serve --model … --port 8080">
         <input type="text" id="dlName" style="width:170px" spellcheck="false" placeholder="name (optional)">
+      </div>
+      <div class="row" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
         <button class="btn" id="dlStart">Start download</button>
+        <span class="hint">starts the previewed command (or the explicit one above, if filled)</span>
+        <span class="spacer"></span>
         <button class="btn ghost" id="dlClear" title="Clear the whole download history — running downloads are stopped and every entry removed. Log files stay on disk.">Clear history</button>
       </div>
       <div class="status" id="dlStatus"></div>

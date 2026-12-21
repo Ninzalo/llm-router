@@ -1251,7 +1251,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // history management: per-row trash icon (top-right) + Clear history
   check("downloads: every row carries a trash icon",
         dDl.querySelectorAll('#dlList [data-dl-del]').length >= 1);
-  check("downloads: Clear history button present", !!dDl.querySelector("#dlClear"));
+  check("downloads: Start/Clear live in their own action row, not the explicit-command row",
+        dDl.querySelector("#dlStart").parentElement !== dDl.querySelector("#dlCommand").parentElement
+        && dDl.querySelector("#dlClear").parentElement === dDl.querySelector("#dlStart").parentElement
+        && dDl.querySelector("#dlStart").parentElement.style.borderTop !== "");
   const dlRowHdr = dDl.querySelector('#dlList [data-dl-del="dl-1"]').closest(".row");
   check("downloads: trash icon sits at the row's top-right corner",
         dlRowHdr.lastElementChild === dDl.querySelector('#dlList [data-dl-del="dl-1"]'));
