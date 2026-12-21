@@ -158,7 +158,7 @@ class RateTracker:
     returns the average with an empty current.
     """
 
-    _SAMPLE_CAP = 20   # most recent rate pairs kept per model (feeds the average)
+    _SAMPLE_CAP = 50   # most recent rate pairs kept per model (feeds the average)
     _RECENT_CAP = 10   # most recent rates kept per instance (the hover table)
     _PERSIST = ("pos", "samples")   # the only fields written to disk (no current)
 

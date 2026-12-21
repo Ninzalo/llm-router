@@ -12,7 +12,7 @@ And the RateTracker behaviour that must hold:
   * the AVERAGES survive model/router/dashboard restarts and a model switch
     (a stopped model keeps its average even though it shows no current rate);
     only a model never started via the router has empty rates
-  * the per-model window is capped at 20 samples and the current rates are
+  * the per-model window is capped at 50 samples and the current rates are
     never persisted to rates.json
 
 Run:  python tests/test_rate_parse.py    (exit 0 == all pass)
@@ -221,12 +221,12 @@ rB = rtB.sample("18590:qwen", _tlog)
 check("t: truncation does not reset the averages (still tg 100, pp 500)",
       rB is not None and near(rB["tg_avg"], 100.0) and near(rB["pp_avg"], 500.0), str(rB))
 
-print("== cap: window is limited to 20 samples; current is never persisted ==")
+print("== cap: window is limited to 50 samples; current is never persisted ==")
 _cdir = _tf.mkdtemp(prefix="llmrouter_rate_cap_")
 _clog = os.path.join(_cdir, "qwen.log")
 _cstate = os.path.join(_cdir, "state")
 with open(_clog, "w", encoding="utf-8") as f:
-    for i in range(1, 26):  # 25 requests: pp = i*100, tg = i*2
+    for i in range(1, 56):  # 55 requests: pp = i*100, tg = i*2
         f.write(f"13:00:{i:02d} Done \u00b7 request {i} \u00b7 input {i*1000:,} \u00b7 cached 0 \u00b7 output 10 \u00b7 tools 0 \u00b7 TTFT 10.0s \u00b7 {i*2} tok/s \u00b7 1.0 tok/cycle\n")
 rtC = RateTracker(state_dir=_cstate)
 c = rtC.sample("18590:qwen", _clog)
@@ -234,10 +234,10 @@ rtC.flush()
 raw = read_json(os.path.join(_cstate, "rates.json"))
 gk = [k for k in raw if os.path.basename(k) == "qwen.log"][0]
 stored = raw[gk]
-check("c1: only the last 20 samples are stored (not all 25)", len(stored.get("samples", [])) == 20, str(len(stored.get("samples", []))))
+check("c1: only the last 50 samples are stored (not all 55)", len(stored.get("samples", [])) == 50, str(len(stored.get("samples", []))))
 check("c2: current pp/tg are NOT persisted", "cur_pp" not in stored and "cur_tg" not in stored, str(sorted(stored.keys())))
-check("c3: pp_avg == mean of the LAST 20 (i=6..25 -> mean 1550)", c is not None and near(c["pp_avg"], 1550.0), str(c))
-check("c4: tg_avg == mean of the LAST 20 (i=6..25 -> mean 31)", c is not None and near(c["tg_avg"], 31.0), str(c))
+check("c3: pp_avg == mean of the LAST 50 (i=6..55 -> mean 3050)", c is not None and near(c["pp_avg"], 3050.0), str(c))
+check("c4: tg_avg == mean of the LAST 50 (i=6..55 -> mean 61)", c is not None and near(c["tg_avg"], 61.0), str(c))
 
 print("== migration: a pre-1.2.7 sums-based rates.json is re-seeded from the log ==")
 _mdir = _tf.mkdtemp(prefix="llmrouter_rate_mig_")
